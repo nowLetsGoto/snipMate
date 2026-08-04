@@ -1,0 +1,236 @@
+/**
+ * IPC 通道常量 + payload 类型映射 + preload 暴露的 SnipAPI 类型。
+ * 硬约定：主/渲染两侧禁止手写字符串通道名，一律引用本文件常量。
+ * 命名规范：`域:动作`。
+ */
+import type {
+  AppSettings,
+  CaptureFrame,
+  CaptureInitData,
+  CaptureMode,
+  ColorSample,
+  PermissionState,
+  PinCreatePayload,
+  PinWindowState,
+  Point,
+  TranslateResult,
+  WindowContext
+} from './types'
+
+// ---------- 通道常量 ----------
+
+export const IPC = {
+  /** R→M invoke：截帧并打开遮罩窗 */
+  CaptureStart: 'capture:start',
+  /** R→M invoke：滚动截图逐帧抓取 */
+  CaptureFrame: 'capture:frame',
+  /** R→M send：关闭所有遮罩窗 */
+  CaptureCancel: 'capture:cancel',
+  /** M→R send：会话已结束，常驻遮罩渲染器应释放上一张大图/Canvas */
+  CaptureReset: 'capture:reset',
+  /** M→R send：遮罩窗初始化数据（全屏帧 + 显示器信息） */
+  CaptureInitData: 'capture:init-data',
+  /**
+   * M→R send（广播）：遮罩窗打开期间主进程按 CURSOR_POLL_MS 轮询到的全局光标位置。
+   * 用于跨多屏实时跟随：渲染层据此重算选区（光标不在本屏则清空选区）。
+   */
+  CaptureCursor: 'capture:cursor',
+  /** M→R send：遮罩窗打开期间全局快捷键转发（如 F3 贴图） */
+  CaptureHotkey: 'capture:hotkey',
+  /** R→M send：滚动截图阶段切换鼠标穿透（sender 窗口） */
+  CaptureSetIgnoreMouse: 'capture:set-ignore-mouse',
+
+  /** R→M invoke：写剪贴板 */
+  ExportCopy: 'export:copy',
+  /** R→M invoke：保存 PNG（系统对话框） */
+  ExportSave: 'export:save',
+
+  /** R→M invoke：创建贴图窗 */
+  PinCreate: 'pin:create',
+  /** R→M invoke：更新贴图窗状态 */
+  PinUpdate: 'pin:update',
+  /** R→M invoke：关闭指定贴图窗 */
+  PinClose: 'pin:close',
+  /** R→M invoke：隐藏全部贴图窗 */
+  PinHideAll: 'pin:hide-all',
+  /** R→M invoke：关闭全部贴图窗 */
+  PinCloseAll: 'pin:close-all',
+  /** R→M send：弹原生右键菜单 */
+  PinContextMenu: 'pin:context-menu',
+  /** M→R send：通知 pin 窗口进入标注态 */
+  PinReAnnotate: 'pin:re-annotate',
+  /** M→R send：贴图窗初始化状态 */
+  PinInit: 'pin:init',
+  /** M→R send：右键菜单"复制"→ 渲染层合成后回传 */
+  PinRequestCopy: 'pin:request-copy',
+  /** M→R send：右键菜单"翻译"→ 渲染层打开译文面板 */
+  PinTranslate: 'pin:translate',
+
+  /** R→M invoke：截帧 + 开取色窗 */
+  PickerOpen: 'picker:open',
+  /** R→M invoke：取色完成（写剪贴板 + 存历史 + 关窗） */
+  PickerPicked: 'picker:picked',
+  /** R→M send：取消取色 */
+  PickerCancel: 'picker:cancel',
+
+  /** R→M invoke：读取设置 */
+  SettingsGet: 'settings:get',
+  /** R→M invoke：写设置（主进程单点写 store + 重注册快捷键） */
+  SettingsSet: 'settings:set',
+  /** M→R send：设置变更广播 */
+  SettingsChanged: 'settings:changed',
+
+  /** R→M invoke：屏幕录制权限状态 */
+  AppPermissionStatus: 'app:permission-status',
+  /** R→M send：跳转系统隐私设置 */
+  AppOpenScreenPrivacy: 'app:open-screen-privacy',
+  /** R→M invoke：打开设置窗口（如翻译密钥未配置时引导） */
+  AppOpenSettings: 'app:open-settings',
+
+  /** R→M invoke：识别图片文字并翻译（OCR + 翻译后端） */
+  TranslateImage: 'translate:image'
+} as const
+
+export type IpcChannel = (typeof IPC)[keyof typeof IPC]
+
+// ---------- Payload 类型 ----------
+
+export interface CaptureStartPayload {
+  mode: CaptureMode
+}
+
+export interface CaptureFramePayload {
+  displayId: number
+}
+
+export interface CaptureHotkeyPayload {
+  action: 'pin'
+}
+
+/**
+ * 主进程轮询到的光标状态（跨屏实时跟随）。
+ * point 为「全局虚拟桌面 DIP」坐标——渲染层需自行减去本窗显示器 bounds 原点
+ * 才能得到 display-relative 坐标（见 renderer/capture/cursor-utils.ts）。
+ */
+export interface CaptureCursorPayload {
+  /** 全局虚拟桌面 DIP 坐标 */
+  point: Point
+  /** 光标当前所在显示器 id（≠ 本窗 displayId 表示光标已移出本屏） */
+  displayId: number
+}
+
+export interface CaptureIgnoreMousePayload {
+  ignore: boolean
+}
+
+export interface ExportCopyPayload {
+  dataURL: string
+}
+
+export interface ExportSavePayload {
+  dataURL: string
+  defaultName: string
+}
+
+export interface ExportSaveResult {
+  savedPath?: string
+}
+
+export interface PinCreateResult {
+  windowId: string
+}
+
+/**
+ * 贴图窗更新补丁。
+ * size/position 独立于 bounds：渲染层不知道窗口的屏幕坐标，
+ * 仅调尺寸时传 size（保持左上角不动），主进程负责合并。
+ */
+export interface PinUpdatePatch {
+  opacity?: number
+  alwaysOnTop?: boolean
+  shapes?: PinWindowState['shapes']
+  dataURL?: string
+  /** DIP 尺寸，保持窗口左上角不动 */
+  size?: { width: number; height: number }
+  /** DIP 全局坐标 */
+  position?: { x: number; y: number }
+}
+
+export interface PinUpdatePayload {
+  windowId: string
+  patch: PinUpdatePatch
+}
+
+export interface PinIdPayload {
+  windowId: string
+}
+
+export interface PermissionStatusResult {
+  screen: PermissionState
+}
+
+export interface TranslateImagePayload {
+  /** PNG dataURL（物理像素） */
+  dataURL: string
+}
+
+// ---------- preload 暴露的渲染层 API ----------
+
+export interface SnipAPI {
+  // 截图
+  startCapture(mode: CaptureMode): Promise<void>
+  /** 滚动截图逐帧抓取（主进程会临时隐藏遮罩窗） */
+  grabFrame(displayId: number): Promise<CaptureFrame>
+  cancelCapture(): void
+  onCaptureInit(cb: (d: CaptureInitData) => void): () => void
+  onCaptureReset(cb: () => void): () => void
+  onCaptureHotkey(cb: (p: CaptureHotkeyPayload) => void): () => void
+  /** 跨屏实时跟随：主进程轮询广播的全局光标位置 */
+  onCaptureCursor(cb: (p: CaptureCursorPayload) => void): () => void
+  /** 滚动截图阶段：true=鼠标穿透到下层应用（forward hover） */
+  setIgnoreMouseEvents(ignore: boolean): void
+
+  // 导出
+  copyImage(dataURL: string): Promise<void>
+  saveImage(dataURL: string, defaultName: string): Promise<ExportSaveResult>
+
+  // 贴图
+  createPin(p: PinCreatePayload): Promise<PinCreateResult>
+  updatePin(windowId: string, patch: PinUpdatePatch): Promise<void>
+  closePin(windowId: string): void
+  showPinContextMenu(windowId: string): void
+  onPinInit(cb: (s: PinWindowState) => void): () => void
+  onReAnnotate(cb: () => void): () => void
+  onPinRequestCopy(cb: () => void): () => void
+  /** 右键菜单"翻译"→ 打开译文面板 */
+  onTranslate(cb: () => void): () => void
+
+  // 取色
+  openPicker(): Promise<void>
+  submitColor(s: ColorSample): Promise<void>
+  cancelPicker(): void
+
+  // 设置
+  getSettings(): Promise<AppSettings>
+  setSettings(patch: Partial<AppSettings>): Promise<AppSettings>
+  onSettingsChanged(cb: (s: AppSettings) => void): () => void
+
+  // 权限
+  getPermissionStatus(): Promise<PermissionStatusResult>
+  openScreenPrivacy(): void
+  /** 打开设置窗口 */
+  openSettings(): void
+
+  // 翻译
+  /** 识别图片文字并翻译，返回原文 + 译文 */
+  translateImage(dataURL: string): Promise<TranslateResult>
+
+  /** 解析 URL query 注入的窗口上下文 */
+  getWindowContext(): WindowContext
+}
+
+declare global {
+  interface Window {
+    snip: SnipAPI
+  }
+}

@@ -1,0 +1,1 @@
+const f=require('node-fetch');const o=f.default||f;module.exports=function(u,...a){console.log('[WF]',typeof u==='string'?u:(u?.href||u?.toString()));return o(u,...a);}

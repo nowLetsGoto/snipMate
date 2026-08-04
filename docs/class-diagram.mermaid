@@ -1,0 +1,158 @@
+classDiagram
+    %% ==================== shared ====================
+    class Rect {
+        +number x
+        +number y
+        +number width
+        +number height
+    }
+    class Point {
+        +number x
+        +number y
+    }
+    class DisplayInfo {
+        +number id
+        +Rect bounds
+        +number scaleFactor
+    }
+    class CaptureFrame {
+        +number displayId
+        +string dataURL
+        +DisplayInfo display
+        +number capturedAt
+    }
+    class CaptureInitData {
+        +CaptureMode mode
+        +CaptureFrame frame
+        +Rect[] windows
+        +PointOrNull cursor
+    }
+    class CaptureWindowContext {
+        +Rect[] windows
+        +PointOrNull cursor
+    }
+
+    %% ==================== main : 窗口探测 ====================
+    class RawWindow {
+        +string app
+        +number x
+        +number y
+        +number w
+        +number h
+    }
+    class NormalizeOptions {
+        +number minSize
+        +number maxCoverage
+        +string[] excludeApps
+    }
+    class WindowDetectUtils {
+        <<module 纯函数>>
+        +parseDetectorOutput(stdout: string) RawWindow[]
+        +resolveCoordSpace(raw: RawWindow[], displaysDip: Rect[], primaryScale: number) CoordSpace
+        +scaleWindows(raw: RawWindow[], factor: number) RawWindow[]
+        +normalizeToDisplay(globalDip: RawWindow[], displayBounds: Rect, opts?: NormalizeOptions) Rect[]
+    }
+    class WindowDetector {
+        -number timeoutMs
+        -string[] excludeApps
+        -boolean warmed
+        +constructor(opts?: WindowDetectorOptions)
+        +hasPermission() boolean
+        +listWindows(display: Display) Promise~RectArray~
+        +warmUp() void
+        -runMac() Promise~RawWindowArray~
+        -runWin() Promise~RawWindowArray~
+        -exec(cmd: string, args: string[]) Promise~string~
+    }
+    class WindowScripts {
+        <<module 常量>>
+        +MAC_LIST_WINDOWS_JXA: string
+        +WIN_LIST_WINDOWS_PS: string
+    }
+
+    %% ==================== main : 编排 ====================
+    class CaptureService {
+        +checkPermission() PermissionState
+        +grabDisplay(displayId: number) Promise~CaptureFrame~
+        +grabCursorDisplay() Promise~CaptureFrame~
+    }
+    class WindowManager {
+        +createCaptureWindows(mode: CaptureMode, frames: CaptureFrame[], ctx?: CaptureWindowContext) void
+        +hasCaptureWindows() boolean
+        +closeTopPin() void
+    }
+    class MainOrchestrator {
+        <<module src/main/index.ts>>
+        +startCapture(mode: CaptureMode) Promise~void~
+        +ensureScreenPermission() Promise~boolean~
+        +maybePromptAccessibility() void
+    }
+
+    %% ==================== renderer ====================
+    class SelectionUtils {
+        <<module 纯函数>>
+        +clamp(v, min, max) number
+        +normalize(r: Rect) Rect
+        +applyResize(orig: Rect, handle: HandleDir, dx, dy) Rect
+        +containsPoint(r: Rect, p: Point) boolean
+        +unionRects(rects: Rect[]) RectOrNull
+        +intersectRect(a: Rect, b: Rect) RectOrNull
+        +roundRect(r: Rect) Rect
+        +selectionForPoint(point: PointOrNull, windows: Rect[], screenRect: Rect) Rect
+        +defaultSelection(w, h, ratio) Rect
+    }
+    class CaptureApp {
+        -CaptureInitData init
+        -RectOrNull selection
+        -boolean autoFollow
+        -Phase phase
+        -boolean confirmed
+        +onInit(d: CaptureInitData) void
+        +handleHoverPoint(p: Point) void
+        +stopAutoFollow() void
+        +handleConfirmed(r: Rect) void
+    }
+    class SelectionOverlay {
+        +RectOrNull selection
+        +boolean interactive
+        +ClickBehavior clickBehavior
+        +onHoverPoint(p: Point) void
+        +onInteractionStart() void
+        +onSelectionChange(r: RectOrNull) void
+        +onSelectionConfirmed(r: Rect) void
+    }
+    class PinApp {
+        -PinWindowState pin
+        -PinMode mode
+        -number opacity
+        +handleWheelNative(e: WheelEvent) void
+        +flushZoom() void
+        +closeSelf() void
+        +handleKeyDown(e: KeyboardEvent) void
+    }
+
+    %% ==================== 关系 ====================
+    CaptureInitData *-- CaptureFrame
+    CaptureInitData *-- Rect : windows
+    CaptureInitData *-- Point : cursor
+    CaptureFrame *-- DisplayInfo
+    DisplayInfo *-- Rect : bounds
+    CaptureWindowContext *-- Rect
+    CaptureWindowContext *-- Point
+
+    WindowDetector ..> WindowDetectUtils : uses
+    WindowDetector ..> WindowScripts : uses
+    WindowDetector ..> RawWindow : produces
+    WindowDetectUtils ..> NormalizeOptions : uses
+    WindowDetectUtils ..> Rect : returns
+
+    MainOrchestrator --> CaptureService
+    MainOrchestrator --> WindowDetector
+    MainOrchestrator --> WindowManager
+    WindowManager ..> CaptureWindowContext
+    WindowManager ..> CaptureInitData : builds
+
+    CaptureApp ..> CaptureInitData : consumes
+    CaptureApp ..> SelectionUtils : uses
+    CaptureApp *-- SelectionOverlay
+    PinApp ..> Rect

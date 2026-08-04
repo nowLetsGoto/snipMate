@@ -1,0 +1,67 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* 全局基础样式：透明窗口（capture/pin/picker）依赖 body 透明背景 */
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: transparent;
+  font-family: Inter, 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif;
+  font-size: 13px;
+  color: theme('colors.ink.DEFAULT');
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  overflow: hidden;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+input,
+textarea {
+  user-select: text;
+}
+
+/* 细滚动条（设置面板） */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(45, 55, 72, 0.15);
+  border-radius: 3px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+@layer components {
+  /* 胶囊工具条容器 */
+  .capsule {
+    @apply flex items-center gap-1 rounded-card bg-paper px-2 py-1.5 shadow-pop;
+  }
+  /* 工具条图标按钮 */
+  .tool-btn {
+    @apply flex h-8 w-8 items-center justify-center rounded-ctrl text-ink-secondary
+      transition-colors duration-150 hover:bg-mist hover:text-ink;
+  }
+  .tool-btn-active {
+    @apply bg-accent-soft text-accent hover:bg-accent-soft hover:text-accent;
+  }
+  /* 主按钮 / 次按钮（设置面板） */
+  .btn-primary {
+    @apply rounded-card bg-primary px-4 py-2 text-sm font-medium text-white
+      transition-colors duration-150 hover:bg-primary-dark;
+  }
+  .btn-secondary {
+    @apply rounded-card bg-mist px-4 py-2 text-sm font-medium text-ink-secondary
+      transition-colors duration-150 hover:bg-gray-200;
+  }
+}

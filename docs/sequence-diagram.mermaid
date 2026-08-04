@@ -1,0 +1,108 @@
+sequenceDiagram
+    autonumber
+    actor U as 用户
+    participant SM as ShortcutManager
+    participant MO as main/index.startCapture
+    participant SC as electron.screen
+    participant CS as CaptureService
+    participant WD as WindowDetector
+    participant OS as osascript / powershell
+    participant WU as window-detect-utils
+    participant WM as WindowManager
+    participant CW as capture-window
+    participant CA as CaptureApp
+    participant SU as selection-utils
+    participant OV as SelectionOverlay
+
+    U->>SM: 按下 F1
+    SM->>MO: startCapture('region')
+    MO->>WM: hasCaptureWindows()
+    WM-->>MO: false（已开则直接 return）
+    MO->>MO: await ensureScreenPermission()
+
+    Note over MO,SC: F1 瞬间快照，后续 await 期间光标移动不影响定位
+    MO->>SC: getCursorScreenPoint()
+    SC-->>MO: cursorGlobal
+    MO->>SC: getDisplayNearestPoint(cursorGlobal)
+    SC-->>MO: display
+
+    par 并行执行（窗口枚举耗时被截帧耗时吸收）
+        MO->>CS: grabDisplay(display.id)
+        CS-->>MO: CaptureFrame
+    and
+        MO->>WD: listWindows(display)
+        WD->>WD: hasPermission()
+        alt 无权限 / 平台非 mac / win
+            WD-->>MO: []
+        else 有权限
+            WD->>OS: execFile(脚本, timeout=800ms, windowsHide)
+            alt 超时 / 非零退出 / 解析失败
+                OS-->>WD: error
+                WD-->>MO: []
+            else 正常
+                OS-->>WD: JSON stdout
+                WD->>WU: parseDetectorOutput(stdout)
+                WU-->>WD: RawWindow[]
+                opt win32
+                    WD->>WU: resolveCoordSpace(raw, displaysDip, primaryScale)
+                    WU-->>WD: dip 或 physical
+                    WD->>SC: screenToDipRect(null, r)（physical 时逐个换算）
+                end
+                WD->>WU: normalizeToDisplay(globalDip, display.bounds, {excludeApps})
+                WU-->>WD: Rect[]（display-relative DIP，已裁剪/过滤/去重）
+                WD-->>MO: Rect[]
+            end
+        end
+    end
+
+    MO->>MO: cursorRel = cursorGlobal - display.bounds
+    MO->>MO: maybePromptAccessibility()（mac 无权限时本次运行仅提示一次，不阻塞）
+    MO->>WM: createCaptureWindows('region', [frame], {windows, cursor: cursorRel})
+    WM->>CW: createCaptureWindow(frame, mode, windowId, ctx)
+    CW->>CW: did-finish-load
+    CW-->>CA: IPC capture:init-data { mode, frame, windows, cursor }
+
+    CA->>SU: selectionForPoint(cursor, windows, screenRect)
+    SU-->>CA: Rect（命中窗口 / 并集包围盒 / 整屏）
+    CA->>CA: setSelection(rect); setAutoFollow(true)
+    CA->>CA: region/scroll → select + autoFollow=true
+    CA->>OV: render(selection, clickBehavior='confirm-current', onHoverPoint, onInteractionStart)
+
+    loop 自动跟随（autoFollow === true 且非拖拽中）
+        U->>OV: mousemove
+        OV-->>CA: onHoverPoint(p)
+        CA->>CA: requestAnimationFrame 节流合流
+        CA->>SU: selectionForPoint(p, windows, screenRect)
+        SU-->>CA: Rect
+        CA->>CA: setSelection(rect)
+    end
+
+    alt 单击确认自动区域
+        U->>OV: mousedown
+        OV-->>CA: onInteractionStart() → setAutoFollow(false)
+        U->>OV: mouseup（位移 < MIN_SELECTION_SIZE）
+        OV->>OV: clickBehavior='confirm-current' → 恢复 prevSel（不冲成整屏）
+        OV-->>CA: onSelectionConfirmed(prevSel)
+    else 手动拖拽自定义选区
+        U->>OV: mousedown + 拖拽 + mouseup
+        OV-->>CA: onInteractionStart() → setAutoFollow(false)
+        OV-->>CA: onSelectionChange(r)
+        OV-->>CA: onSelectionConfirmed(r)
+    end
+
+    CA->>CA: region → 标注态（annotate）；scroll → 抓帧态（scroll）
+
+    Note over U,OV: ===== 功能 A / B：贴图窗交互 =====
+
+    U->>CA: 触控板捏合（wheel + ctrlKey）
+    CA->>CA: PinApp 原生 wheel(passive:false) → preventDefault()
+    CA->>CA: factor = clamp(1 - deltaY*PIN_PINCH_STEP, ±PIN_PINCH_MAX_STEP)
+    CA->>WM: updatePin(windowId, { size })（rAF 合流后一次性发出）
+    Note over CA: opacity-on-wheel 分支已移除；透明度仅由悬停滑杆显式控制
+
+    U->>CA: 点击贴图聚焦后按 Esc
+    alt mode === 'annotate'
+        CA->>CA: cancelAnnotate()（保护未保存标注）
+    else mode === 'view'
+        CA->>WM: closePin(windowId) → destroy + pinStates 清理 + 托盘刷新
+    end

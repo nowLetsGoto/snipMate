@@ -1,0 +1,257 @@
+/**
+ * IpcRouter：全部 ipcMain 处理器（薄路由，调各模块）。
+ */
+import { dirname, join } from 'node:path'
+import { writeFile } from 'node:fs/promises'
+import { BrowserWindow, Menu, app, clipboard, dialog, ipcMain, nativeImage, shell } from 'electron'
+import { IPC } from '../shared/ipc'
+import type {
+  CaptureFramePayload,
+  CaptureIgnoreMousePayload,
+  CaptureStartPayload,
+  ExportCopyPayload,
+  ExportSavePayload,
+  ExportSaveResult,
+  PermissionStatusResult,
+  PinCreateResult,
+  PinIdPayload,
+  PinUpdatePayload,
+  TranslateImagePayload
+} from '../shared/ipc'
+import type { AppSettings, ColorSample, PinCreatePayload, TranslateResult } from '../shared/types'
+import type { CaptureService } from './capture'
+import type { SettingsStore } from './settings'
+import type { ShortcutManager } from './shortcuts'
+import type { TrayController } from './tray'
+import type { TranslationService } from './translation'
+import type { WindowManager } from './windows/manager'
+
+export interface IpcRouterDeps {
+  captureService: CaptureService
+  windowManager: WindowManager
+  settingsStore: SettingsStore
+  shortcutManager: ShortcutManager
+  trayController: TrayController
+  translationService: TranslationService
+  /** 编排动作（定义在 main/index.ts，避免循环依赖） */
+  actions: {
+    startCapture: (mode: 'region' | 'scroll') => Promise<void>
+    openPicker: () => Promise<void>
+    /** 结束截图会话：停光标轮询 + 隐藏（保留）遮罩窗池 */
+    endCapture: () => void
+  }
+}
+
+const delay = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+
+export class IpcRouter {
+  constructor(private readonly deps: IpcRouterDeps) {}
+
+  registerHandlers(): void {
+    const {
+      captureService,
+      windowManager,
+      settingsStore,
+      shortcutManager,
+      trayController,
+      translationService,
+      actions
+    } = this.deps
+
+    // ---------- 截图 ----------
+
+    ipcMain.handle(IPC.CaptureStart, async (_e, payload: CaptureStartPayload) => {
+      await actions.startCapture(payload.mode)
+    })
+
+    ipcMain.handle(IPC.CaptureFrame, async (_e, payload: CaptureFramePayload) => {
+      // 临时隐藏遮罩窗，避免把遮罩自身截进帧里
+      windowManager.setCaptureWindowsOpacity(0)
+      await delay(180)
+      try {
+        return await captureService.grabDisplay(payload.displayId)
+      } finally {
+        windowManager.setCaptureWindowsOpacity(1)
+      }
+    })
+
+    // 窗池化：取消只 hide 不 destroy，下次 F1 直接复用（秒开的关键）
+    ipcMain.on(IPC.CaptureCancel, () => {
+      actions.endCapture()
+    })
+
+    ipcMain.on(IPC.CaptureSetIgnoreMouse, (e, payload: CaptureIgnoreMousePayload) => {
+      const win = BrowserWindow.fromWebContents(e.sender)
+      win?.setIgnoreMouseEvents(payload.ignore, { forward: true })
+    })
+
+    // ---------- 导出 ----------
+
+    ipcMain.handle(IPC.ExportCopy, (_e, payload: ExportCopyPayload) => {
+      const img = nativeImage.createFromDataURL(payload.dataURL)
+      clipboard.writeImage(img)
+    })
+
+    ipcMain.handle(
+      IPC.ExportSave,
+      async (_e, payload: ExportSavePayload): Promise<ExportSaveResult> => {
+        // 先收起遮罩窗（hide，保留窗池），避免置顶遮罩盖住系统保存对话框
+        actions.endCapture()
+        const settings = settingsStore.get()
+        const defaultDir = settings.saveDir ?? app.getPath('downloads')
+        const { canceled, filePath } = await dialog.showSaveDialog({
+          title: '保存截图',
+          defaultPath: join(defaultDir, payload.defaultName),
+          filters: [{ name: 'PNG 图片', extensions: ['png'] }]
+        })
+        if (canceled || !filePath) return {}
+        const img = nativeImage.createFromDataURL(payload.dataURL)
+        await writeFile(filePath, img.toPNG())
+        settingsStore.set({ saveDir: dirname(filePath) })
+        return { savedPath: filePath }
+      }
+    )
+
+    // ---------- 贴图 ----------
+
+    ipcMain.handle(IPC.PinCreate, (_e, payload: PinCreatePayload): PinCreateResult => {
+      const windowId = windowManager.createPinWindow(payload)
+      trayController.rebuildMenu()
+      return { windowId }
+    })
+
+    ipcMain.handle(IPC.PinUpdate, (_e, { windowId, patch }: PinUpdatePayload) => {
+      const win = windowManager.get(windowId)
+      if (!win) return
+      if (patch.size) {
+        const cur = win.getBounds()
+        win.setBounds({
+          x: cur.x,
+          y: cur.y,
+          width: Math.max(40, Math.round(patch.size.width)),
+          height: Math.max(40, Math.round(patch.size.height))
+        })
+      }
+      if (patch.position) {
+        win.setPosition(Math.round(patch.position.x), Math.round(patch.position.y))
+      }
+      if (patch.opacity !== undefined) {
+        win.setOpacity(Math.min(1, Math.max(0.2, patch.opacity)))
+      }
+      if (patch.alwaysOnTop !== undefined) {
+        win.setAlwaysOnTop(patch.alwaysOnTop, 'floating')
+      }
+      windowManager.updatePinState(windowId, {
+        ...(patch.opacity !== undefined ? { opacity: patch.opacity } : {}),
+        ...(patch.alwaysOnTop !== undefined ? { alwaysOnTop: patch.alwaysOnTop } : {}),
+        ...(patch.shapes ? { shapes: patch.shapes } : {}),
+        ...(patch.dataURL ? { dataURL: patch.dataURL } : {}),
+        bounds: win.getBounds()
+      })
+    })
+
+    ipcMain.handle(IPC.PinClose, (_e, { windowId }: PinIdPayload) => {
+      windowManager.get(windowId)?.destroy()
+      trayController.rebuildMenu()
+    })
+
+    ipcMain.handle(IPC.PinHideAll, () => {
+      windowManager.hideAllPins()
+    })
+
+    ipcMain.handle(IPC.PinCloseAll, () => {
+      windowManager.closeAllPins()
+      trayController.rebuildMenu()
+    })
+
+    ipcMain.on(IPC.PinContextMenu, (_e, { windowId }: PinIdPayload) => {
+      const win = windowManager.get(windowId)
+      if (!win) return
+      const state = windowManager.getPinState(windowId)
+      const menu = Menu.buildFromTemplate([
+        { label: '复制', click: () => win.webContents.send(IPC.PinRequestCopy) },
+        { label: '标注', click: () => win.webContents.send(IPC.PinReAnnotate) },
+        {
+          label: '置顶',
+          type: 'checkbox',
+          checked: state?.alwaysOnTop ?? true,
+          click: (item) => {
+            win.setAlwaysOnTop(item.checked, 'floating')
+            windowManager.updatePinState(windowId, { alwaysOnTop: item.checked })
+          }
+        },
+        { type: 'separator' },
+        {
+          label: '翻译',
+          click: () => win.webContents.send(IPC.PinTranslate)
+        },
+        { type: 'separator' },
+        {
+          label: '关闭',
+          click: () => {
+            win.destroy()
+            trayController.rebuildMenu()
+          }
+        }
+      ])
+      menu.popup({ window: win })
+    })
+
+    // ---------- 取色 ----------
+
+    ipcMain.handle(IPC.PickerOpen, async () => {
+      await actions.openPicker()
+    })
+
+    ipcMain.handle(IPC.PickerPicked, (_e, sample: ColorSample) => {
+      clipboard.writeText(sample.format === 'hex' ? sample.hex : sample.rgb)
+      settingsStore.pushColorHistory(sample)
+      windowManager.closePickerWindow()
+    })
+
+    ipcMain.on(IPC.PickerCancel, () => {
+      windowManager.closePickerWindow()
+    })
+
+    // ---------- 设置 ----------
+
+    ipcMain.handle(IPC.SettingsGet, (): AppSettings => settingsStore.get())
+
+    ipcMain.handle(IPC.SettingsSet, (_e, patch: Partial<AppSettings>): AppSettings => {
+      const next = settingsStore.set(patch)
+      if (patch.hotkeys) {
+        shortcutManager.reRegister(next)
+      }
+      trayController.rebuildMenu()
+      windowManager.broadcast(IPC.SettingsChanged, next)
+      return next
+    })
+
+    // ---------- 权限 ----------
+
+    ipcMain.handle(IPC.AppPermissionStatus, (): PermissionStatusResult => {
+      return { screen: captureService.checkPermission() }
+    })
+
+    ipcMain.on(IPC.AppOpenScreenPrivacy, () => {
+      if (process.platform === 'darwin') {
+        void shell.openExternal(
+          'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'
+        )
+      }
+    })
+
+    ipcMain.on(IPC.AppOpenSettings, () => {
+      windowManager.showSettingsWindow()
+    })
+
+    // ---------- 翻译 ----------
+
+    ipcMain.handle(
+      IPC.TranslateImage,
+      (_e, payload: TranslateImagePayload): Promise<TranslateResult> => {
+        return translationService.translateImage(payload.dataURL)
+      }
+    )
+  }
+}

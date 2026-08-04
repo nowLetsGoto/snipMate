@@ -1,0 +1,39 @@
+appId: com.snipmate.app
+productName: SnipMate
+directories:
+  output: release
+files:
+  - out/**
+extraResources:
+  - from: resources
+    to: resources
+asar: true
+# tesseract.js 运行时（node worker 脚本 + tesseract.js-core 的 .wasm 核心）必须
+# 从 asar 中解包为真实文件，否则 worker / wasm 无法被正常加载，且 node 端
+# require('tesseract.js') 解析其依赖（tesseract.js-core / node-fetch 等）会失败。
+# 直接解包全部 node_modules 最稳妥；resources/tessdata 由 extraResources 复制。
+asarUnpack:
+  # tesseract.js 的 worker 子进程必须从真实磁盘文件加载，且 worker 内部会
+  # require 它的运行时依赖（node-fetch 等）。只解包 tesseract 自身会导致依赖
+  # 仍留在 app.asar 中而无法被 worker 解析，因此解包全部 node_modules 最稳妥。
+  - "**/node_modules/**"
+mac:
+  icon: build/SnipMate.icns
+  target:
+    - dmg
+  category: public.app-category.utilities
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+  notarize:
+    teamId: ${APPLE_TEAM_ID}
+  extendInfo:
+    NSScreenCaptureUsageDescription: SnipMate 需要屏幕录制权限以进行截图与取色。
+win:
+  target:
+    - nsis
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
