@@ -13,7 +13,7 @@ import {
 } from '@shared/constants'
 import { AnnotationCanvas } from '@renderer/components/AnnotationCanvas'
 import { AnnotationToolbar } from '@renderer/components/AnnotationToolbar'
-import { TranslatePanel } from '@renderer/components/TranslatePanel'
+import { TranslatePanel, type TranslatePanelResizeEdge } from '@renderer/components/TranslatePanel'
 import { exportComposite, useAnnotations } from '@renderer/components/useAnnotations'
 import {
   shouldZoomPinFromWheel,
@@ -22,6 +22,23 @@ import {
 } from './zoom-utils'
 
 type PinMode = 'view' | 'annotate'
+
+/** 译文面板不参与贴图缩放，主窗口额外为它预留这段 DIP 宽度。 */
+const TRANSLATE_PANEL_WIDTH = 320
+const TRANSLATE_PANEL_GAP = 12
+const TRANSLATE_PANEL_MIN_WIDTH = 220
+const TRANSLATE_PANEL_MAX_WIDTH = 640
+const TRANSLATE_PANEL_MIN_HEIGHT = 160
+const TRANSLATE_PANEL_MAX_HEIGHT = 900
+
+interface TranslatePanelRect {
+  /** 相对图片右边缘的横向间距。 */
+  x: number
+  /** 相对贴图窗口顶部的纵向位置。 */
+  y: number
+  width: number
+  height: number
+}
 
 function useWindowSize(): { width: number; height: number } {
   const [size, setSize] = useState({ width: window.innerWidth, height: window.innerHeight })
@@ -47,6 +64,28 @@ export function PinApp(): React.JSX.Element {
     loading: boolean
     result: TranslateResult | null
   }>({ open: false, loading: false, result: null })
+  /** 译文展开时，左侧图片视口保持原尺寸，避免底图被额外面板宽度拉伸。 */
+  const [imageViewport, setImageViewport] = useState({
+    width: window.innerWidth,
+    height: window.innerHeight
+  })
+  const imageViewportRef = useRef(imageViewport)
+  const previousImageViewportRef = useRef(imageViewport)
+  const restoreTranslateWindowRef = useRef(false)
+  const [translatePanelRect, setTranslatePanelRect] = useState<TranslatePanelRect>(() => ({
+    x: TRANSLATE_PANEL_GAP,
+    y: 0,
+    width: TRANSLATE_PANEL_WIDTH,
+    height: Math.min(620, Math.max(TRANSLATE_PANEL_MIN_HEIGHT, Math.round(window.innerHeight * 0.8)))
+  }))
+  const translatePanelRectRef = useRef(translatePanelRect)
+  const panelResizeRef = useRef<{
+    edge: TranslatePanelResizeEdge
+    startX: number
+    startY: number
+    rect: TranslatePanelRect
+  } | null>(null)
+  const panelResizeCleanupRef = useRef<(() => void) | null>(null)
   /** 只接收最后一次翻译请求，避免连续点击后旧响应覆盖新结果。 */
   const translateRequestRef = useRef(0)
   /** 当前底图 dataURL 引用（供右键/按钮触发翻译时读取最新值） */
@@ -55,6 +94,53 @@ export function PinApp(): React.JSX.Element {
     pinDataUrlRef.current = pin?.dataURL ?? null
   }, [pin])
   const windowSize = useWindowSize()
+
+  // 普通状态下跟随用户手动调整的贴图尺寸；关闭译文时等待窗口恢复后再吸收新尺寸。
+  useEffect(() => {
+    if (translate.open) return
+    const current = imageViewportRef.current
+    if (restoreTranslateWindowRef.current && windowSize.width > current.width) return
+    restoreTranslateWindowRef.current = false
+    const next = { width: windowSize.width, height: windowSize.height }
+    imageViewportRef.current = next
+    setImageViewport(next)
+  }, [translate.open, windowSize])
+
+  useEffect(() => {
+    translatePanelRectRef.current = translatePanelRect
+  }, [translatePanelRect])
+
+  // 贴图缩放时按相同比例调整译文面板，保持两块内容的视觉比例；面板手动调整不会触发此逻辑。
+  useEffect(() => {
+    const previous = previousImageViewportRef.current
+    previousImageViewportRef.current = imageViewport
+    if (!translate.open || previous.width <= 0 || previous.height <= 0) return
+    if (previous.width === imageViewport.width && previous.height === imageViewport.height) return
+    const widthScale = imageViewport.width / previous.width
+    const heightScale = imageViewport.height / previous.height
+    const current = translatePanelRectRef.current
+    const next = {
+      ...current,
+      width: Math.min(TRANSLATE_PANEL_MAX_WIDTH, Math.max(TRANSLATE_PANEL_MIN_WIDTH, Math.round(current.width * widthScale))),
+      height: Math.min(TRANSLATE_PANEL_MAX_HEIGHT, Math.max(TRANSLATE_PANEL_MIN_HEIGHT, Math.round(current.height * heightScale)))
+    }
+    translatePanelRectRef.current = next
+    setTranslatePanelRect(next)
+  }, [imageViewport, translate.open])
+
+  // 译文面板必须在 BrowserWindow 边界内，打开时扩宽窗口，关闭时恢复到原贴图尺寸。
+  useEffect(() => {
+    if (!pin) return
+    if (!translate.open && !restoreTranslateWindowRef.current) return
+    if (panelResizeRef.current) return
+    const image = imageViewportRef.current
+    const panel = translatePanelRectRef.current
+    const width = translate.open ? image.width + panel.x + panel.width : image.width
+    const height = translate.open ? Math.max(image.height, panel.y + panel.height) : image.height
+    if (translate.open) restoreTranslateWindowRef.current = true
+    if (Math.abs(window.innerWidth - width) < 2 && Math.abs(window.innerHeight - height) < 2) return
+    void window.snip.updatePin(pin.windowId, { size: { width, height } })
+  }, [pin, translate.open, imageViewport.width, imageViewport.height, translatePanelRect])
 
   const annotations = useAnnotations()
   const baseCanvasRef = useRef<HTMLCanvasElement | null>(null)
@@ -97,7 +183,7 @@ export function PinApp(): React.JSX.Element {
 
   /** 当前显示尺寸下的 DIP → 物理像素倍率 */
   const displayScale = useCallback((): number => {
-    return naturalRef.current.width / Math.max(1, window.innerWidth)
+    return naturalRef.current.width / Math.max(1, imageViewportRef.current.width)
   }, [])
 
   const copyComposite = useCallback(async (): Promise<void> => {
@@ -105,7 +191,12 @@ export function PinApp(): React.JSX.Element {
     const sf = displayScale()
     const dataURL = await exportComposite(
       baseCanvasRef.current,
-      { x: 0, y: 0, width: window.innerWidth, height: window.innerHeight },
+      {
+        x: 0,
+        y: 0,
+        width: imageViewportRef.current.width,
+        height: imageViewportRef.current.height
+      },
       sf,
       annotations.shapes
     )
@@ -176,8 +267,8 @@ export function PinApp(): React.JSX.Element {
       zoomBoundsRef.current = {
         x: window.screenX,
         y: window.screenY,
-        width: window.innerWidth,
-        height: window.innerHeight
+        width: imageViewportRef.current.width,
+        height: imageViewportRef.current.height
       }
     }
     syncBounds()
@@ -212,8 +303,8 @@ export function PinApp(): React.JSX.Element {
         const current = zoomBoundsRef.current ?? {
           x: window.screenX,
           y: window.screenY,
-          width: window.innerWidth,
-          height: window.innerHeight
+          width: imageViewportRef.current.width,
+          height: imageViewportRef.current.height
         }
         // 滚轮 / 双指捏合（wheel 带 ctrlKey）统一以贴图中心缩放。
         // factor = 1 - deltaY * PIN_PINCH_STEP，钳到 [1-MAX_STEP, 1+MAX_STEP]
@@ -222,15 +313,33 @@ export function PinApp(): React.JSX.Element {
         const width = Math.max(40, Math.round(current.width * factor))
         const height = Math.max(40, Math.round(width * current.height / Math.max(1, current.width)))
         const centered = zoomBoundsAroundCenter(current, { width, height })
-        zoomBoundsRef.current = { ...centered.position, ...centered.size }
+        const nextImage = { width: centered.size.width, height: centered.size.height }
+        imageViewportRef.current = nextImage
+        setImageViewport(nextImage)
+        // zoomBoundsRef 始终只保存贴图视口；翻译面板属于窗口外框，不能参与下一次缩放基准。
+        const panel = translatePanelRectRef.current
+        const panelWindowWidth = translate.open ? panel.x + panel.width : 0
+        const panelWindowHeight = translate.open ? panel.y + panel.height : 0
+        zoomBoundsRef.current = {
+          ...centered.position,
+          ...nextImage
+        }
         zoomPendingCountRef.current += 1
         const markZoomComplete = (): void => {
           zoomPendingCountRef.current = Math.max(0, zoomPendingCountRef.current - 1)
         }
-        void window.snip.updatePin(pin.windowId, centered).then(markZoomComplete, () => {
-          zoomBoundsRef.current = null
-          markZoomComplete()
-        })
+        void window.snip
+          .updatePin(pin.windowId, {
+            position: centered.position,
+            size: {
+              width: translate.open ? nextImage.width + panelWindowWidth : nextImage.width,
+              height: translate.open ? Math.max(nextImage.height, panelWindowHeight) : nextImage.height
+            }
+          })
+          .then(markZoomComplete, () => {
+            zoomBoundsRef.current = null
+            markZoomComplete()
+          })
       })
     }
     window.addEventListener('wheel', onWheel, { passive: false })
@@ -242,7 +351,7 @@ export function PinApp(): React.JSX.Element {
       }
       wheelAccRef.current = null
     }
-  }, [pin, mode])
+  }, [pin, mode, translate.open])
 
   // ---------- 手动拖拽窗口 ----------
 
@@ -318,6 +427,107 @@ export function PinApp(): React.JSX.Element {
     if (pin) window.snip.closePin(pin.windowId)
   }, [pin])
 
+  const closeTranslate = useCallback((): void => {
+    translateRequestRef.current += 1
+    restoreTranslateWindowRef.current = true
+    setTranslate((t) => ({ ...t, open: false, loading: false }))
+  }, [])
+
+  const handlePanelResizeStart = useCallback(
+    (edge: TranslatePanelResizeEdge, event: React.PointerEvent<HTMLSpanElement>): void => {
+      event.preventDefault()
+      event.stopPropagation()
+      event.currentTarget.setPointerCapture(event.pointerId)
+      panelResizeCleanupRef.current?.()
+
+      const start = translatePanelRectRef.current
+      panelResizeRef.current = {
+        edge,
+        startX: event.clientX,
+        startY: event.clientY,
+        rect: start
+      }
+      // 先给拖拽方向预留最大空间，避免指针刚到窗口边缘就无法继续调整。
+      if (pin && translate.open) {
+        const reserveWidth = imageViewportRef.current.width + start.x + (edge.includes('e') || edge.includes('w') ? TRANSLATE_PANEL_MAX_WIDTH : start.width)
+        const reserveHeight = Math.max(
+          imageViewportRef.current.height,
+          start.y + (edge.includes('n') || edge.includes('s') ? TRANSLATE_PANEL_MAX_HEIGHT : start.height)
+        )
+        void window.snip.updatePin(pin.windowId, { size: { width: reserveWidth, height: reserveHeight } })
+      }
+
+      const onMove = (moveEvent: PointerEvent): void => {
+        const active = panelResizeRef.current
+        if (!active) return
+        const dx = moveEvent.clientX - active.startX
+        const dy = moveEvent.clientY - active.startY
+        const { edge: activeEdge, rect: initial } = active
+        const right = initial.x + initial.width
+        const bottom = initial.y + initial.height
+        let x = initial.x
+        let y = initial.y
+        let width = initial.width
+        let height = initial.height
+
+        if (activeEdge.includes('w')) {
+          const requestedX = initial.x + dx
+          if (requestedX < 4) {
+            x = 4
+            width = Math.min(TRANSLATE_PANEL_MAX_WIDTH, Math.max(TRANSLATE_PANEL_MIN_WIDTH, initial.width - dx))
+          } else {
+            x = Math.min(right - TRANSLATE_PANEL_MIN_WIDTH, requestedX)
+            width = right - x
+          }
+        } else if (activeEdge.includes('e')) {
+          width = Math.min(TRANSLATE_PANEL_MAX_WIDTH, Math.max(TRANSLATE_PANEL_MIN_WIDTH, initial.width + dx))
+        }
+        if (activeEdge.includes('n')) {
+          const requestedY = initial.y + dy
+          if (requestedY < 0) {
+            y = 0
+            height = Math.min(TRANSLATE_PANEL_MAX_HEIGHT, Math.max(TRANSLATE_PANEL_MIN_HEIGHT, initial.height - dy))
+          } else {
+            y = Math.min(bottom - TRANSLATE_PANEL_MIN_HEIGHT, requestedY)
+            height = bottom - y
+          }
+        } else if (activeEdge.includes('s')) {
+          height = Math.min(TRANSLATE_PANEL_MAX_HEIGHT, Math.max(TRANSLATE_PANEL_MIN_HEIGHT, initial.height + dy))
+        }
+
+        const next = { x, y, width, height }
+        translatePanelRectRef.current = next
+        setTranslatePanelRect(next)
+      }
+      const onUp = (): void => {
+        const finalRect = translatePanelRectRef.current
+        panelResizeRef.current = null
+        panelResizeCleanupRef.current?.()
+        if (pin && translate.open) {
+          void window.snip.updatePin(pin.windowId, {
+            size: {
+              width: imageViewportRef.current.width + finalRect.x + finalRect.width,
+              height: Math.max(imageViewportRef.current.height, finalRect.y + finalRect.height)
+            }
+          })
+        }
+      }
+      const cleanup = (): void => {
+        window.removeEventListener('pointermove', onMove)
+        window.removeEventListener('pointerup', onUp)
+        if (panelResizeCleanupRef.current === cleanup) panelResizeCleanupRef.current = null
+      }
+      panelResizeCleanupRef.current = cleanup
+      window.addEventListener('pointermove', onMove)
+      window.addEventListener('pointerup', onUp)
+    },
+    [pin, translate.open]
+  )
+
+  useEffect(() => {
+    return () => panelResizeCleanupRef.current?.()
+  }, [])
+
   // ---------- Esc 关闭/取消 ----------
 
   useEffect(() => {
@@ -341,28 +551,30 @@ export function PinApp(): React.JSX.Element {
 
   return (
     <div
-      className="relative h-screen w-screen overflow-hidden rounded-pin"
-      style={{
-        boxShadow: '0 4px 16px rgba(0,0,0,0.08)',
-        border: `${PIN_BORDER_WIDTH}px solid ${TOKENS.primary}`,
-        boxSizing: 'border-box',
-        cursor: annotating ? 'default' : 'grab'
-      }}
-      onMouseDown={handleDragStart}
-      onDoubleClick={() => {
-        // 双击贴图任意区域快速关闭（包括翻译面板和标注画布）。
-        closeSelf()
-      }}
-      onMouseEnter={() => setHover(true)}
-      onMouseLeave={() => setHover(false)}
-      onContextMenu={handleContextMenu}
+      className="relative h-screen w-screen overflow-visible"
     >
-      <img
-        src={pin.dataURL}
-        alt=""
-        draggable={false}
-        className="pointer-events-none absolute inset-0 h-full w-full rounded-pin"
-      />
+      <div
+        className="absolute left-0 top-0 overflow-hidden rounded-pin"
+        style={{
+          width: imageViewport.width,
+          height: imageViewport.height,
+          boxShadow: '0 4px 16px rgba(0,0,0,0.08)',
+          border: `${PIN_BORDER_WIDTH}px solid ${TOKENS.primary}`,
+          boxSizing: 'border-box',
+          cursor: annotating ? 'default' : 'grab'
+        }}
+        onMouseDown={handleDragStart}
+        onDoubleClick={closeSelf}
+        onMouseEnter={() => setHover(true)}
+        onMouseLeave={() => setHover(false)}
+        onContextMenu={handleContextMenu}
+      >
+        <img
+          src={pin.dataURL}
+          alt=""
+          draggable={false}
+          className="pointer-events-none absolute inset-0 h-full w-full rounded-pin"
+        />
 
       {/* 已保存的追加标注（视图模式静态渲染） + 标注模式画布 */}
       <div
@@ -370,8 +582,8 @@ export function PinApp(): React.JSX.Element {
         style={{ pointerEvents: annotating ? 'auto' : 'none' }}
       >
         <AnnotationCanvas
-          width={windowSize.width}
-          height={windowSize.height}
+          width={imageViewport.width}
+          height={imageViewport.height}
           shapes={annotations.shapes}
           activeTool={annotating ? activeTool : null}
           style={style}
@@ -464,18 +676,21 @@ export function PinApp(): React.JSX.Element {
         </div>
       )}
 
-      {/* 译文面板（OCR 识别 + 翻译结果，叠加显示，不破坏原图） */}
+      </div>
+
+      {/* 译文面板独占右侧空间，不覆盖贴图。 */}
       {translate.open && (
         <TranslatePanel
+          left={imageViewport.width + translatePanelRect.x}
+          top={translatePanelRect.y}
+          width={translatePanelRect.width}
+          height={translatePanelRect.height}
+          onResizeStart={handlePanelResizeStart}
           loading={translate.loading}
           result={translate.result}
-          onClose={() => {
-            translateRequestRef.current += 1
-            setTranslate((t) => ({ ...t, open: false, loading: false }))
-          }}
+          onClose={closeTranslate}
           onOpenSettings={() => {
-            translateRequestRef.current += 1
-            setTranslate((t) => ({ ...t, open: false }))
+            closeTranslate()
             window.snip.openSettings()
           }}
         />

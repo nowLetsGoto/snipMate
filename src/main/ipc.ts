@@ -64,10 +64,25 @@ export class IpcRouter {
       await actions.startCapture(payload.mode)
     })
 
-    ipcMain.handle(IPC.CaptureFrame, async (_e, payload: CaptureFramePayload) => {
-      // 临时隐藏遮罩窗，避免把遮罩自身截进帧里
+    ipcMain.handle(IPC.CaptureFrame, async (event, payload: CaptureFramePayload) => {
+      // macOS 正常路径：直接从这个全屏遮罩窗之下采集，既能排除选区/预览控件，
+      // 又不必每 420ms 将整窗设为透明，避免用户看到界面周期性跳动。
+      if (payload.hideOverlay) {
+        const captureWindow = BrowserWindow.fromWebContents(event.sender)
+        if (captureWindow && !captureWindow.isDestroyed()) {
+          const cleanFrame = captureService.grabDisplayBelowWindow(
+            payload.displayId,
+            captureWindow.getNativeWindowHandle()
+          )
+          if (cleanFrame) return cleanFrame
+        }
+      }
+
+      // 兼容降级：旧版 native helper / 非 macOS 平台仍使用原策略，优先保证
+      // 长图内容不包含截图自身 UI。正式 macOS 包会在 build:native 后走上面的无闪烁路径。
+      if (!payload.hideOverlay) return captureService.grabDisplay(payload.displayId)
       windowManager.setCaptureWindowsOpacity(0)
-      await delay(180)
+      await delay(32)
       try {
         return await captureService.grabDisplay(payload.displayId)
       } finally {

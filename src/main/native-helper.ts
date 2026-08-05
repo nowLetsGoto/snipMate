@@ -9,6 +9,11 @@ const ADDON_NAME = 'snipmate-native.node'
 interface MacNativeAddon {
   listWindows: () => RawWindow[]
   captureDisplay: (displayId: number) => Buffer
+  /**
+   * 从指定 Electron 原生窗口之下抓取显示器内容。
+   * 仅新版 macOS helper 提供；旧的已安装 helper 会自然降级。
+   */
+  captureDisplayBelowWindow?: (displayId: number, nativeWindowHandle: Buffer) => Buffer
 }
 
 let resolvedAddon: MacNativeAddon | null | undefined
@@ -50,6 +55,24 @@ export function listMacWindows(): RawWindow[] | null {
 export function captureMacDisplay(displayId: number): Buffer | null {
   try {
     return loadMacNativeAddon()?.captureDisplay(displayId) ?? null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 抓取指定原生窗口之下的显示器内容。
+ *
+ * 滚动截图的全屏透明遮罩窗本身包含选区边框和右侧预览。如果每一帧都靠
+ * `setOpacity(0)` 排除它，界面会按采样周期闪烁。CoreGraphics 的
+ * `OnScreenBelowWindow` 可以直接排除该窗口，UI 因而保持稳定可见。
+ */
+export function captureMacDisplayBelowWindow(
+  displayId: number,
+  nativeWindowHandle: Buffer
+): Buffer | null {
+  try {
+    return loadMacNativeAddon()?.captureDisplayBelowWindow?.(displayId, nativeWindowHandle) ?? null
   } catch {
     return null
   }

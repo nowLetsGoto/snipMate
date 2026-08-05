@@ -38,8 +38,8 @@ const api: SnipAPI = {
   startCapture(mode: CaptureMode): Promise<void> {
     return ipcRenderer.invoke(IPC.CaptureStart, { mode })
   },
-  grabFrame(displayId: number): Promise<CaptureFrame> {
-    return ipcRenderer.invoke(IPC.CaptureFrame, { displayId })
+  grabFrame(displayId: number, hideOverlay = false): Promise<CaptureFrame> {
+    return ipcRenderer.invoke(IPC.CaptureFrame, { displayId, hideOverlay })
   },
   cancelCapture(): void {
     ipcRenderer.send(IPC.CaptureCancel)

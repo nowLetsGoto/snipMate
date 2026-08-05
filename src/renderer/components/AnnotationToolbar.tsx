@@ -1,5 +1,5 @@
 /**
- * 胶囊标注工具条：撤销 · 7 类工具 · 色板/粗细 · 出口按钮（复制/贴图/保存/取消）。
+ * 胶囊标注工具条：撤销 · 7 类工具 · 色板/粗细 · 滚动截图/导出。
  * compact 模式（pin 再标注）：只显示工具 + 撤销 + 完成/取消。
  */
 import React from 'react'
@@ -8,7 +8,7 @@ import { ANNOTATION_COLORS, STROKE_WIDTHS, TOKENS } from '@shared/constants'
 
 // ---------- 线性图标（stroke 1.5，圆角端点） ----------
 
-type IconName =
+export type IconName =
   | 'undo'
   | 'rect'
   | 'ellipse'
@@ -17,13 +17,14 @@ type IconName =
   | 'text'
   | 'mosaic'
   | 'eraser'
+  | 'scroll'
   | 'copy'
   | 'pin'
   | 'save'
   | 'close'
   | 'check'
 
-function Icon({ name }: { name: IconName }): React.JSX.Element {
+export function Icon({ name }: { name: IconName }): React.JSX.Element {
   const common = {
     width: 18,
     height: 18,
@@ -90,6 +91,15 @@ function Icon({ name }: { name: IconName }): React.JSX.Element {
           <path d="M8 20h12" />
         </svg>
       )
+    case 'scroll':
+      return (
+        <svg {...common}>
+          <rect x="5" y="3" width="14" height="18" rx="2" />
+          <path d="M9 7h6" />
+          <path d="M12 10v7" />
+          <path d="m9 14 3 3 3-3" />
+        </svg>
+      )
     case 'copy':
       return (
         <svg {...common}>
@@ -149,6 +159,7 @@ export interface AnnotationToolbarProps {
   canUndo: boolean
   onUndo: () => void
   /** region 模式出口 */
+  onScrollCapture?: () => void
   onCopy?: () => void
   onPin?: () => void
   onSave?: () => void
@@ -170,6 +181,7 @@ export function AnnotationToolbar(props: AnnotationToolbarProps): React.JSX.Elem
     onStyleChange,
     canUndo,
     onUndo,
+    onScrollCapture,
     onCopy,
     onPin,
     onSave,
@@ -263,6 +275,9 @@ export function AnnotationToolbar(props: AnnotationToolbarProps): React.JSX.Elem
         </>
       ) : (
         <>
+          <button type="button" className="tool-btn" title="滚动截图" onClick={onScrollCapture}>
+            <Icon name="scroll" />
+          </button>
           <button type="button" className="tool-btn" title="复制 (Ctrl+C / Enter)" onClick={onCopy}>
             <Icon name="copy" />
           </button>

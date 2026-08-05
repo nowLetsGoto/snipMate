@@ -1,5 +1,5 @@
 /**
- * 译文面板：贴图窗底部浮层，展示 OCR 原文 + 译文，可分别复制。
+ * 译文面板：贴图右侧独立面板，展示 OCR 原文 + 译文，可分别复制。
  * - loading：识别并翻译中（含 OCR 进度）
  * - NO_BAIDU_KEY：未配置密钥，引导去设置
  * - 其他 error：展示错误信息
@@ -9,9 +9,18 @@ import { useState, type ReactNode } from 'react'
 import type { TranslateResult } from '@shared/types'
 import { TOKENS, TRANSLATE_TARGET_LANGS } from '@shared/constants'
 
+export type TranslatePanelResizeEdge = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw'
+
 interface TranslatePanelProps {
   loading: boolean
   result: TranslateResult | null
+  /** 相对于贴图窗口左侧的 DIP 偏移。 */
+  left: number
+  /** 相对于贴图窗口顶部的 DIP 偏移。 */
+  top: number
+  width: number
+  height: number
+  onResizeStart: (edge: TranslatePanelResizeEdge, event: React.PointerEvent<HTMLSpanElement>) => void
   onClose: () => void
   onOpenSettings: () => void
 }
@@ -63,6 +72,11 @@ function Block({ title, value, onCopy }: { title: string; value: string; onCopy:
 export function TranslatePanel({
   loading,
   result,
+  left,
+  top,
+  width,
+  height,
+  onResizeStart,
   onClose,
   onOpenSettings
 }: TranslatePanelProps): React.JSX.Element {
@@ -73,13 +87,39 @@ export function TranslatePanel({
   return (
     <div
       data-translate-panel="true"
-      className="absolute inset-x-0 bottom-0 z-30 flex min-h-0 max-h-[80%] flex-col rounded-b-pin text-white"
+      className="absolute left-0 top-0 z-30 flex min-h-0 flex-col rounded-card text-white"
       style={{
+        left,
+        top,
+        width,
+        height,
         background: 'rgba(45,55,72,0.94)',
-        boxShadow: '0 -4px 16px rgba(0,0,0,0.18)'
+        boxShadow: '0 4px 16px rgba(0,0,0,0.22)'
       }}
       onMouseDown={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
     >
+      {(
+        [
+          ['n', 'left-2 right-2 -top-1 h-2', 'ns-resize'],
+          ['s', 'bottom-1 left-2 right-2 h-2', 'ns-resize'],
+          ['e', 'right-1 top-2 bottom-2 w-2', 'ew-resize'],
+          ['w', 'left-1 top-2 bottom-2 w-2', 'ew-resize'],
+          ['ne', 'right-1 -top-1 h-3 w-3', 'nesw-resize'],
+          ['nw', 'left-1 -top-1 h-3 w-3', 'nwse-resize'],
+          ['se', 'bottom-1 right-1 h-3 w-3', 'nwse-resize'],
+          ['sw', 'bottom-1 left-1 h-3 w-3', 'nesw-resize']
+        ] as const
+      ).map(([edge, className, cursor]) => (
+        <span
+          key={edge}
+          aria-hidden="true"
+          className={`absolute z-40 ${className}`}
+          style={{ cursor }}
+          onPointerDown={(event) => onResizeStart(edge, event)}
+        />
+      ))}
+
       {/* 头部 */}
       <div className="flex shrink-0 items-center justify-between px-3 pb-1 pt-2">
         <span className="text-xs font-semibold">翻译</span>

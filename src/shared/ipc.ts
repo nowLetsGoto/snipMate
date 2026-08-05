@@ -22,7 +22,7 @@ import type {
 export const IPC = {
   /** R→M invoke：截帧并打开遮罩窗 */
   CaptureStart: 'capture:start',
-  /** R→M invoke：滚动截图逐帧抓取 */
+  /** R→M invoke：滚动截图自动抓帧 */
   CaptureFrame: 'capture:frame',
   /** R→M send：关闭所有遮罩窗 */
   CaptureCancel: 'capture:cancel',
@@ -101,6 +101,8 @@ export interface CaptureStartPayload {
 
 export interface CaptureFramePayload {
   displayId: number
+  /** 预览/工具条压入选区时临时隐藏遮罩，避免 UI 被截入长图。 */
+  hideOverlay?: boolean
 }
 
 export interface CaptureHotkeyPayload {
@@ -179,8 +181,8 @@ export interface TranslateImagePayload {
 export interface SnipAPI {
   // 截图
   startCapture(mode: CaptureMode): Promise<void>
-  /** 滚动截图逐帧抓取（主进程会临时隐藏遮罩窗） */
-  grabFrame(displayId: number): Promise<CaptureFrame>
+  /** 滚动截图自动抓帧；仅 UI 与选区重叠时需要隐藏遮罩。 */
+  grabFrame(displayId: number, hideOverlay?: boolean): Promise<CaptureFrame>
   cancelCapture(): void
   onCaptureInit(cb: (d: CaptureInitData) => void): () => void
   onCaptureReset(cb: () => void): () => void

@@ -11,7 +11,7 @@ import { join } from 'node:path'
 import { desktopCapturer, screen, systemPreferences } from 'electron'
 import type { Display } from 'electron'
 import type { CaptureFrame, DisplayInfo, PermissionState } from '../shared/types'
-import { captureMacDisplay } from './native-helper'
+import { captureMacDisplay, captureMacDisplayBelowWindow } from './native-helper'
 
 function toDisplayInfo(display: Display): DisplayInfo {
   return {
@@ -74,6 +74,30 @@ export class CaptureService {
     // then 的成功/失败分支都消化回调结果，不生成额外的 unhandled rejection。
     void capture.then(clear, clear)
     return capture
+  }
+
+  /**
+   * macOS 专用：截取位于 Electron 全屏遮罩窗之下的内容。
+   *
+   * 常规滚动采样不能再通过把整个遮罩窗调为透明来避开自身 UI：这会令
+   * 选区与右侧预览每隔一帧闪烁。原生 helper 能定位 BrowserWindow 的
+   * NSView，并用 CGWindowList 直接从该窗口下方取图。没有新版 helper 或
+   * 不支持的平台返回 null，由调用方走兼容降级路径。
+   */
+  grabDisplayBelowWindow(displayId: number, nativeWindowHandle: Buffer): CaptureFrame | null {
+    if (!this.nativeMacCapture || process.platform !== 'darwin') return null
+    const display =
+      screen.getAllDisplays().find((item) => item.id === displayId) ?? screen.getPrimaryDisplay()
+    const startedAt = performance.now()
+    const nativePng = captureMacDisplayBelowWindow(display.id, nativeWindowHandle)
+    if (!nativePng) return null
+    try {
+      return this.frameFromPng(display, nativePng, startedAt, 'coregraphics-below-window')
+    } catch (error) {
+      // 输出尺寸不匹配时不能把错误帧交给拼接器；交回 IPC 走现有的透明窗兜底。
+      console.warn('[capture] macOS 窗口下方捕获失败，回退兼容路径：', error)
+      return null
+    }
   }
 
   /** 逐屏截取所有显示器的全屏帧 */
@@ -142,7 +166,7 @@ export class CaptureService {
     display: Display,
     png: Buffer,
     startedAt: number,
-    backend: 'coregraphics' | 'screencapture'
+    backend: 'coregraphics' | 'coregraphics-below-window' | 'screencapture'
   ): CaptureFrame {
     const capturedAt = performance.now()
     const expectedWidth = Math.round(display.bounds.width * display.scaleFactor)

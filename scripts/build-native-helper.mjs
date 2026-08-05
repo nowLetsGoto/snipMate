@@ -30,6 +30,8 @@ const result = spawnSync(
     '-framework',
     'Foundation',
     '-framework',
+    'AppKit',
+    '-framework',
     'CoreGraphics',
     '-framework',
     'ImageIO',

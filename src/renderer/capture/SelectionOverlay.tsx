@@ -67,6 +67,8 @@ export interface SelectionOverlayProps {
   showMask: boolean
   /** scroll 阶段虚线边框样式 */
   dashed?: boolean
+  /** 是否显示选区尺寸；滚动采集时关闭，避免徽标进入选区画面。 */
+  showBadge?: boolean
 }
 
 export function SelectionOverlay(props: SelectionOverlayProps): React.JSX.Element {
@@ -81,7 +83,8 @@ export function SelectionOverlay(props: SelectionOverlayProps): React.JSX.Elemen
     clickBehavior = 'default',
     interactive,
     showMask,
-    dashed = false
+    dashed = false,
+    showBadge = true
   } = props
 
   const [drag, setDrag] = useState<DragState | null>(null)
@@ -208,7 +211,8 @@ export function SelectionOverlay(props: SelectionOverlayProps): React.JSX.Elemen
               top: sel.y,
               width: sel.width,
               height: sel.height,
-              border: dashed ? `2px dashed ${TOKENS.primary}` : `1.5px solid ${TOKENS.primary}`,
+              border: dashed ? 'none' : `1.5px solid ${TOKENS.primary}`,
+              outline: dashed ? `2px dashed ${TOKENS.primary}` : 'none',
               boxShadow: showMask ? '0 0 0 1px rgba(255,255,255,0.35) inset' : 'none',
               // 选区内部已变成"拖出子选区"语义，cursor 与外层保持一致
               cursor: interactive ? 'crosshair' : 'default'
@@ -306,15 +310,17 @@ export function SelectionOverlay(props: SelectionOverlayProps): React.JSX.Elemen
             })}
 
           {/* 尺寸徽标 */}
-          <div
-            className="absolute rounded-ctrl bg-ink/80 px-2 py-0.5 text-xs text-white"
-            style={{
-              left: clamp(sel.x, 4, screenWidth - 90),
-              top: sel.y > 28 ? sel.y - 26 : sel.y + 6
-            }}
-          >
-            {Math.round(sel.width)} × {Math.round(sel.height)}
-          </div>
+          {showBadge && (
+            <div
+              className="absolute rounded-ctrl bg-ink/80 px-2 py-0.5 text-xs text-white"
+              style={{
+                left: clamp(sel.x, 4, screenWidth - 90),
+                top: sel.y > 28 ? sel.y - 26 : sel.y + 6
+              }}
+            >
+              {Math.round(sel.width)} × {Math.round(sel.height)}
+            </div>
+          )}
         </>
       )}
     </div>

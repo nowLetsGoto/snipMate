@@ -1,5 +1,5 @@
 /**
- * 截图遮罩流程编排：框选 → 标注 →（复制 / 保存 / 贴图）；scroll 模式：框选 → 逐帧捕获 → 拼接导出。
+ * 截图遮罩流程编排：框选 → 标注 →（滚动截图 / 复制 / 保存 / 贴图）。
  * 每个显示器一个遮罩窗实例，选区不跨显示器。
  *
  * 窗池化后的两层结构（重要）：
@@ -21,7 +21,7 @@ import { DEFAULT_SETTINGS } from '@shared/constants'
 import { AnnotationCanvas } from '@renderer/components/AnnotationCanvas'
 import { AnnotationToolbar } from '@renderer/components/AnnotationToolbar'
 import { exportComposite, useAnnotations } from '@renderer/components/useAnnotations'
-import { ScrollCapturePanel } from './ScrollCapturePanel'
+import { ScrollCapturePanel, type ScrollCaptureStatus } from './ScrollCapturePanel'
 import { SelectionOverlay } from './SelectionOverlay'
 import { StitchEngine, cropFrameToRegion } from './stitch'
 import { selectionForPoint } from './selection-utils'
@@ -29,8 +29,13 @@ import { screenRectOf, selectionForCursor } from './cursor-utils'
 
 type Phase = 'select' | 'annotate' | 'scroll'
 
-const TOOLBAR_WIDTH = 600
+const TOOLBAR_WIDTH = 720
 const TOOLBAR_HEIGHT = 48
+const SCROLL_CAPTURE_INTERVAL = 420
+const SCROLL_PREVIEW_MAX_WIDTH = 220
+const SCROLL_PREVIEW_MIN_WIDTH = 120
+const SCROLL_TOOLBAR_WIDTH = 174
+const SCROLL_UI_GAP = 12
 
 function clamp(v: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, v))
@@ -41,15 +46,6 @@ function defaultFileName(): string {
   const d = new Date()
   const pad = (n: number): string => String(n).padStart(2, '0')
   return `SnipMate_${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.png`
-}
-
-function loadImageSize(dataURL: string): Promise<{ width: number; height: number }> {
-  return new Promise((resolve, reject) => {
-    const img = new Image()
-    img.onload = (): void => resolve({ width: img.naturalWidth, height: img.naturalHeight })
-    img.onerror = (): void => reject(new Error('图片加载失败'))
-    img.src = dataURL
-  })
 }
 
 /**
@@ -114,9 +110,11 @@ function CaptureSession({
     strokeWidth: DEFAULT_SETTINGS.annotation.strokeWidth
   })
   const [busy, setBusy] = useState(false)
-  // 滚动截图状态
+  const [exporting, setExporting] = useState(false)
   const [frameCount, setFrameCount] = useState(0)
-  const [longResult, setLongResult] = useState<string | null>(null)
+  const [previewVersion, setPreviewVersion] = useState(0)
+  const [outputSize, setOutputSize] = useState({ width: 0, height: 0 })
+  const [scrollStatus, setScrollStatus] = useState<ScrollCaptureStatus>('starting')
 
   // 底图解码就绪标记：选区跟随阶段也可以先接收 Enter/F3，就绪后补跑
   const [baseReady, setBaseReady] = useState(false)
@@ -130,6 +128,11 @@ function CaptureSession({
   /** 空闲 Canvas 尚未构建时，导出动作可用它立即触发。 */
   const prepareBaseCanvasRef = useRef<(() => void) | null>(null)
   const stitchRef = useRef<StitchEngine>(new StitchEngine())
+  const scrollGenerationRef = useRef(0)
+  const capturePromiseRef = useRef<Promise<void> | null>(null)
+  const exportingRef = useRef(false)
+  const phaseRef = useRef<Phase>(phase)
+  phaseRef.current = phase
 
   // 功能 C：自动跟随状态机
   // 初始：true（光标移动时跟随窗口选区）；任何 mousedown 后永久 false
@@ -284,26 +287,281 @@ function CaptureSession({
     // 丢弃解码窗口期内暂存的出口动作，避免 Esc 后底图就绪时又被补跑
     pendingActionRef.current = null
     setPendingAction(false)
+    scrollGenerationRef.current++
+    exportingRef.current = false
+    window.snip.setIgnoreMouseEvents(false)
     window.snip.cancelCapture()
+  }, [])
+
+  // ---------- 滚动截图 ----------
+
+  const physicalRegionFor = useCallback(
+    (region: Rect): Rect => ({
+      x: region.x * scaleFactor,
+      y: region.y * scaleFactor,
+      width: region.width * scaleFactor,
+      height: region.height * scaleFactor
+    }),
+    [scaleFactor]
+  )
+
+  const regionPhysical = useMemo((): Rect | null => {
+    return selection ? physicalRegionFor(selection) : null
+  }, [selection, physicalRegionFor])
+
+  const scrollLayout = useMemo(() => {
+    if (!selection) {
+      return {
+        previewStyle: { display: 'none' } as React.CSSProperties,
+        toolbarStyle: { display: 'none' } as React.CSSProperties,
+        hideOverlayForCapture: true
+      }
+    }
+
+    const rightSpace = screenW - (selection.x + selection.width) - SCROLL_UI_GAP - 8
+    const leftSpace = selection.x - SCROLL_UI_GAP - 8
+    const canUseRight = rightSpace >= SCROLL_PREVIEW_MIN_WIDTH
+    const canUseLeft = leftSpace >= SCROLL_PREVIEW_MIN_WIDTH
+    const availableSide = canUseRight ? rightSpace : canUseLeft ? leftSpace : screenW - 16
+    const previewWidth = Math.min(
+      SCROLL_PREVIEW_MAX_WIDTH,
+      Math.max(80, Math.min(availableSide, screenW - 16))
+    )
+    const previewLeft = canUseRight
+      ? selection.x + selection.width + SCROLL_UI_GAP
+      : canUseLeft
+        ? selection.x - SCROLL_UI_GAP - previewWidth
+        : screenW - previewWidth - 8
+    const previewHeight = Math.min(screenH - 16, Math.max(180, selection.height))
+    const previewTop = clamp(selection.y, 8, Math.max(8, screenH - previewHeight - 8))
+    const toolbarHeight = 44
+    const below = selection.y + selection.height + SCROLL_UI_GAP
+    const above = selection.y - SCROLL_UI_GAP - toolbarHeight
+    const toolbarTop =
+      below + toolbarHeight <= screenH - 8
+        ? below
+        : above >= 8
+          ? above
+          : clamp(selection.y + selection.height - toolbarHeight - 8, 8, screenH - toolbarHeight - 8)
+    const toolbarLeft = clamp(
+      selection.x + selection.width - SCROLL_TOOLBAR_WIDTH,
+      8,
+      Math.max(8, screenW - SCROLL_TOOLBAR_WIDTH - 8)
+    )
+    return {
+      previewStyle: {
+        left: previewLeft,
+        top: previewTop,
+        width: previewWidth,
+        height: previewHeight,
+        zIndex: 30
+      } as React.CSSProperties,
+      toolbarStyle: { left: toolbarLeft, top: toolbarTop, zIndex: 30 } as React.CSSProperties,
+      // 滚动算法必须比较真实屏幕内容；遮罩边框、状态徽标或预览控件不能进入任何帧。
+      hideOverlayForCapture: true
+    }
+  }, [selection, screenW, screenH])
+
+  const syncStitchState = useCallback((): void => {
+    const engine = stitchRef.current
+    setFrameCount(engine.frameCount)
+    setOutputSize({ width: engine.outputWidth, height: engine.outputHeight })
+    setPreviewVersion((version) => version + 1)
+  }, [])
+
+  const appendScrollFrame = useCallback(
+    async (dataURL: string, region: Rect, generation: number): Promise<void> => {
+      const imageData = await cropFrameToRegion(dataURL, region)
+      if (scrollGenerationRef.current !== generation) return
+      const result = stitchRef.current.appendFrame(imageData)
+      if (result === 'added') {
+        syncStitchState()
+        setScrollStatus('waiting')
+      } else if (result === 'duplicate') {
+        setScrollStatus('waiting')
+      } else {
+        setScrollStatus('no-overlap')
+      }
+    },
+    [syncStitchState]
+  )
+
+  const beginScrollCapture = useCallback(
+    (region: Rect): void => {
+      const generation = ++scrollGenerationRef.current
+      stitchRef.current.reset()
+      capturePromiseRef.current = null
+      exportingRef.current = false
+      annotations.reset()
+      setSelection(region)
+      setConfirmed(true)
+      setAutoFollow(false)
+      setActiveTool(null)
+      phaseRef.current = 'scroll'
+      setPhase('scroll')
+      setBusy(true)
+      setExporting(false)
+      setFrameCount(0)
+      setPreviewVersion(0)
+      setOutputSize({ width: 0, height: 0 })
+      setScrollStatus('starting')
+      window.snip.setIgnoreMouseEvents(true)
+
+      const initial = (async (): Promise<void> => {
+        try {
+          await appendScrollFrame(init.frame.dataURL, physicalRegionFor(region), generation)
+        } catch (error) {
+          if (scrollGenerationRef.current === generation) {
+            console.error('[scroll] 首帧裁剪失败：', error)
+            setScrollStatus('error')
+          }
+        } finally {
+          if (scrollGenerationRef.current === generation) setBusy(false)
+        }
+      })()
+      capturePromiseRef.current = initial
+      void initial.finally(() => {
+        if (capturePromiseRef.current === initial) capturePromiseRef.current = null
+      })
+    },
+    [annotations, appendScrollFrame, init.frame.dataURL, physicalRegionFor]
+  )
+
+  const captureScrollFrame = useCallback(
+    (force = false): Promise<void> => {
+      const active = capturePromiseRef.current
+      if (active) return active
+      if (
+        phaseRef.current !== 'scroll' ||
+        !regionPhysical ||
+        (exportingRef.current && !force)
+      ) {
+        return Promise.resolve()
+      }
+
+      const generation = scrollGenerationRef.current
+      const capture = (async (): Promise<void> => {
+        setBusy(true)
+        setScrollStatus('capturing')
+        try {
+          const frame = await window.snip.grabFrame(
+            init.frame.displayId,
+            scrollLayout.hideOverlayForCapture
+          )
+          await appendScrollFrame(frame.dataURL, regionPhysical, generation)
+        } catch (error) {
+          if (scrollGenerationRef.current === generation) {
+            console.error('[scroll] 自动抓帧失败：', error)
+            setScrollStatus('error')
+          }
+        } finally {
+          if (scrollGenerationRef.current === generation) setBusy(false)
+        }
+      })()
+      capturePromiseRef.current = capture
+      void capture.finally(() => {
+        if (capturePromiseRef.current === capture) capturePromiseRef.current = null
+      })
+      return capture
+    }, [appendScrollFrame, init.frame.displayId, regionPhysical, scrollLayout.hideOverlayForCapture])
+
+  useEffect(() => {
+    if (phase !== 'scroll') return
+    const timer = window.setInterval(() => {
+      void captureScrollFrame()
+    }, SCROLL_CAPTURE_INTERVAL)
+    return () => window.clearInterval(timer)
+  }, [phase, captureScrollFrame])
+
+  useEffect(() => {
+    return () => {
+      scrollGenerationRef.current++
+      exportingRef.current = false
+      window.snip.setIgnoreMouseEvents(false)
+    }
+  }, [])
+
+  const exportScrollImage = useCallback(async (): Promise<string | null> => {
+    if (stitchRef.current.frameCount === 0 || exportingRef.current) return null
+    exportingRef.current = true
+    setExporting(true)
+    await captureScrollFrame(true)
+    if (stitchRef.current.frameCount === 0) return null
+    return stitchRef.current.exportLong()
+  }, [captureScrollFrame])
+
+  const scrollCopy = useCallback(async (): Promise<void> => {
+    try {
+      const dataURL = await exportScrollImage()
+      if (!dataURL) return
+      await window.snip.copyImage(dataURL)
+      window.snip.setIgnoreMouseEvents(false)
+      window.snip.cancelCapture()
+    } catch (error) {
+      console.error('[scroll] 复制失败：', error)
+      exportingRef.current = false
+      setExporting(false)
+      setScrollStatus('error')
+    }
+  }, [exportScrollImage])
+
+  const scrollSave = useCallback(async (): Promise<void> => {
+    try {
+      const dataURL = await exportScrollImage()
+      if (!dataURL) return
+      window.snip.setIgnoreMouseEvents(false)
+      await window.snip.saveImage(dataURL, defaultFileName())
+    } catch (error) {
+      console.error('[scroll] 保存失败：', error)
+      exportingRef.current = false
+      setExporting(false)
+      setScrollStatus('error')
+    }
+  }, [exportScrollImage])
+
+  const scrollPin = useCallback(async (): Promise<void> => {
+    if (!selection) return
+    try {
+      const dataURL = await exportScrollImage()
+      if (!dataURL) return
+      const naturalWidth = stitchRef.current.outputWidth / scaleFactor
+      const naturalHeight = stitchRef.current.outputHeight / scaleFactor
+      const fit = Math.min(1, (screenW * 0.6) / naturalWidth, (screenH * 0.8) / naturalHeight)
+      await window.snip.createPin({
+        dataURL,
+        size: {
+          width: Math.max(40, Math.round(naturalWidth * fit)),
+          height: Math.max(40, Math.round(naturalHeight * fit))
+        },
+        scaleFactor,
+        position: {
+          x: init.frame.display.bounds.x + selection.x,
+          y: init.frame.display.bounds.y + selection.y
+        }
+      })
+      window.snip.setIgnoreMouseEvents(false)
+      window.snip.cancelCapture()
+    } catch (error) {
+      console.error('[scroll] 贴图失败：', error)
+      exportingRef.current = false
+      setExporting(false)
+      setScrollStatus('error')
+    }
+  }, [selection, exportScrollImage, scaleFactor, screenW, screenH, init.frame.display.bounds])
+
+  const renderScrollPreview = useCallback((canvas: HTMLCanvasElement): void => {
+    stitchRef.current.renderToCanvas(canvas)
   }, [])
 
   // ---------- 框选确认 ----------
 
   const handleConfirmed = useCallback(
-    (r: Rect): void => {
+    (region: Rect): void => {
       setConfirmed(true)
-      if (init.mode === 'scroll') {
-        setPhase('scroll')
-        stitchRef.current.reset()
-        setFrameCount(0)
-        // 穿透鼠标：让用户滚动下层页面（控制条悬停时恢复接管）
-        window.snip.setIgnoreMouseEvents(true)
-      } else {
-        setPhase('annotate')
-      }
-      void r
+      if (init.mode === 'scroll') beginScrollCapture(region)
+      else setPhase('annotate')
     },
-    [init.mode]
+    [init.mode, beginScrollCapture]
   )
 
   // ---------- 键盘 / 全局快捷键 ----------
@@ -311,13 +569,17 @@ function CaptureSession({
   const doCopyRef = useRef(doCopy)
   const doPinRef = useRef(doPin)
   const doSaveRef = useRef(doSave)
+  const scrollCopyRef = useRef(scrollCopy)
+  const scrollPinRef = useRef(scrollPin)
   const handleConfirmedRef = useRef(handleConfirmed)
   doCopyRef.current = doCopy
   doPinRef.current = doPin
   doSaveRef.current = doSave
+  scrollCopyRef.current = scrollCopy
+  scrollPinRef.current = scrollPin
   handleConfirmedRef.current = handleConfirmed
 
-  /** 出口动作统一入口：底图未解码完时先暂存，就绪后自动补跑 */
+  /** 普通截图出口统一入口：底图未解码完时先暂存，就绪后自动补跑。 */
   const requestExport = useCallback((action: 'copy' | 'pin' | 'save'): void => {
     if (!baseReadyRef.current) {
       pendingActionRef.current = action
@@ -330,7 +592,6 @@ function CaptureSession({
     else void doSaveRef.current()
   }, [])
 
-  // 底图就绪 → 补跑用户在解码窗口期内触发的出口动作
   useEffect(() => {
     if (!baseReady) return
     const action = pendingActionRef.current
@@ -343,115 +604,55 @@ function CaptureSession({
   }, [baseReady])
 
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') {
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
         doCancel()
         return
       }
-      // 未确认时（scroll 模式的预选框）：Enter 确认当前选区
       if (!confirmed) {
-        if (e.key === 'Enter' && selection) {
-          e.preventDefault()
+        if (event.key === 'Enter' && selection) {
+          event.preventDefault()
           handleConfirmedRef.current(selection)
         }
         return
       }
-      if (e.key === 'Enter') {
-        e.preventDefault()
+
+      const copyRequested =
+        event.key === 'Enter' ||
+        ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'c')
+      if (phaseRef.current === 'scroll') {
+        if (copyRequested) {
+          event.preventDefault()
+          void scrollCopyRef.current()
+        } else if (event.key === 'F3') {
+          event.preventDefault()
+          void scrollPinRef.current()
+        }
+        return
+      }
+
+      if (copyRequested) {
+        event.preventDefault()
         requestExport('copy')
-      } else if (e.key === 'F3') {
-        e.preventDefault()
+      } else if (event.key === 'F3') {
+        event.preventDefault()
         requestExport('pin')
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
-        e.preventDefault()
+      } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z') {
+        event.preventDefault()
         annotations.undo()
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
-        e.preventDefault()
-        requestExport('copy')
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [confirmed, selection, doCancel, annotations, requestExport])
 
-  // 全局 F3 被主进程拦截时的转发（遮罩打开期间，仅可见遮罩窗收得到）
   useEffect(() => {
-    return window.snip.onCaptureHotkey((p) => {
-      if (p.action === 'pin' && confirmed && selection) {
-        requestExport('pin')
-      }
+    return window.snip.onCaptureHotkey((payload) => {
+      if (payload.action !== 'pin' || !confirmed || !selection) return
+      if (phaseRef.current === 'scroll') void scrollPinRef.current()
+      else requestExport('pin')
     })
   }, [confirmed, selection, requestExport])
-
-  // ---------- 滚动截图 ----------
-
-  const regionPhysical = useMemo((): Rect | null => {
-    if (!selection) return null
-    return {
-      x: selection.x * scaleFactor,
-      y: selection.y * scaleFactor,
-      width: selection.width * scaleFactor,
-      height: selection.height * scaleFactor
-    }
-  }, [selection, scaleFactor])
-
-  const scrollCapture = useCallback(async (): Promise<void> => {
-    if (!regionPhysical || busy) return
-    setBusy(true)
-    try {
-      const frame = await window.snip.grabFrame(init.frame.displayId)
-      const imageData = await cropFrameToRegion(frame.dataURL, regionPhysical)
-      stitchRef.current.appendFrame(imageData)
-      setFrameCount(stitchRef.current.frameCount)
-    } catch (err) {
-      console.error('[scroll] 抓帧失败：', err)
-    } finally {
-      setBusy(false)
-    }
-  }, [init, regionPhysical, busy])
-
-  const scrollFinish = useCallback((): void => {
-    try {
-      const dataURL = stitchRef.current.exportLong()
-      setLongResult(dataURL)
-      window.snip.setIgnoreMouseEvents(false)
-    } catch (err) {
-      console.error('[scroll] 拼接失败：', err)
-    }
-  }, [])
-
-  const scrollRestart = useCallback((): void => {
-    stitchRef.current.reset()
-    setFrameCount(0)
-    setLongResult(null)
-    window.snip.setIgnoreMouseEvents(true)
-  }, [])
-
-  const scrollCopy = useCallback(async (): Promise<void> => {
-    if (!longResult) return
-    await window.snip.copyImage(longResult)
-    window.snip.cancelCapture()
-  }, [longResult])
-
-  const scrollSave = useCallback((): void => {
-    if (!longResult) return
-    void window.snip.saveImage(longResult, defaultFileName())
-  }, [longResult])
-
-  const scrollPin = useCallback(async (): Promise<void> => {
-    if (!longResult || !selection) return
-    const size = await loadImageSize(longResult)
-    await window.snip.createPin({
-      dataURL: longResult,
-      size,
-      scaleFactor,
-      position: {
-        x: init.frame.display.bounds.x + selection.x,
-        y: init.frame.display.bounds.y + selection.y
-      }
-    })
-    window.snip.cancelCapture()
-  }, [longResult, init, selection, scaleFactor])
 
   // ---------- 布局计算 ----------
 
@@ -468,16 +669,9 @@ function CaptureSession({
     return { position: 'absolute', left, top, zIndex: 30 }
   }, [selection, screenW, screenH])
 
-  const scrollPanelStyle = useMemo((): React.CSSProperties => {
-    if (!selection) return { display: 'none' }
-    const below = selection.y + selection.height + 12
-    const top = below + 80 < screenH ? below : Math.max(8, selection.y - 92)
-    return { left: clamp(selection.x, 8, Math.max(8, screenW - 480)), top, zIndex: 30 }
-  }, [selection, screenW, screenH])
-
   // 标注开始（选择了工具或已有图形）后锁定选区
   const selectionInteractive =
-    phase !== 'scroll' && !longResult && activeTool === null && annotations.shapes.length === 0
+    phase !== 'scroll' && activeTool === null && annotations.shapes.length === 0
 
   return (
     <div className="relative h-screen w-screen overflow-hidden">
@@ -508,6 +702,7 @@ function CaptureSession({
           interactive={selectionInteractive}
           showMask={phase !== 'scroll'}
           dashed={phase === 'scroll'}
+          showBadge={phase !== 'scroll'}
         />
       </div>
 
@@ -548,6 +743,7 @@ function CaptureSession({
             onStyleChange={setStyle}
             canUndo={annotations.canUndo}
             onUndo={annotations.undo}
+            onScrollCapture={() => beginScrollCapture(selection)}
             onCopy={() => requestExport('copy')}
             onPin={() => requestExport('pin')}
             onSave={() => requestExport('save')}
@@ -561,15 +757,17 @@ function CaptureSession({
         <ScrollCapturePanel
           frameCount={frameCount}
           busy={busy}
-          finished={longResult !== null}
-          onCapture={() => void scrollCapture()}
-          onFinish={scrollFinish}
+          exporting={exporting}
+          status={scrollStatus}
+          previewVersion={previewVersion}
+          outputSize={outputSize}
+          renderPreview={renderScrollPreview}
           onCancel={doCancel}
           onCopy={() => void scrollCopy()}
-          onSave={scrollSave}
+          onSave={() => void scrollSave()}
           onPin={() => void scrollPin()}
-          onRestart={scrollRestart}
-          panelStyle={scrollPanelStyle}
+          previewStyle={scrollLayout.previewStyle}
+          toolbarStyle={scrollLayout.toolbarStyle}
         />
       )}
 

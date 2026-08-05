@@ -19,7 +19,7 @@
 | 4 | 6 类标注 + 撤销 | Konva（react-konva）对象化图形，shapes 数组即状态，撤销=pop；马赛克实现：对选区像素块化（离屏 canvas 将区域缩小再放大回填），以 Konva.Image 形式加入 shapes，与其他标注统一管理 |
 | 5 | 屏幕取色 | 不引入原生依赖：进入取色时截一帧全屏 → 全屏透明窗口内用离屏 canvas `getImageData` 按鼠标位置取像素，渲染放大镜（8×）+ 十字准星 |
 | 6 | 全局快捷键 | `globalShortcut.register`，注册失败（被占用）时托盘气泡/通知提示并在设置面板标红，功能仍可从托盘菜单触发（降级可用） |
-| 7 | 滚动长截图（P1） | 手动滚动 + 逐帧捕获：用户框选区域后，点击"捕获"或按间隔自动抓取选区帧；拼接用逐行像素 diff 找相邻帧重叠区（自底部向上滑动窗口比对行哈希），不引入 opencv |
+| 7 | 滚动长截图（P1） | 用户滚动 + 自动采集：选区确认后按节流间隔抓取，首帧立即进入右侧 Canvas 预览；使用稀疏像素采样和容错重叠评分，固定顶栏不重复、无可信重叠时不硬拼 |
 | 8 | 多显示器坐标系 | 统一约定：窗口定位用 DIP（Electron 逻辑坐标），图像数据为物理像素；`CaptureResult` 携带 `scaleFactor` 与 `displayBounds`，渲染层换算 |
 
 #### 1.2 框架选型
@@ -68,7 +68,7 @@
 | 通道 | 方向/模式 | Payload → 返回 |
 |------|-----------|----------------|
 | `capture:start` | R→M invoke | `{ mode: 'region'\|'scroll' }` → `void`（主进程截帧并开遮罩窗） |
-| `capture:frame` | R→M invoke | `{ displayId }` → `CaptureFrame`（滚动截图逐帧抓取） |
+| `capture:frame` | R→M invoke | `{ displayId, hideOverlay? }` → `CaptureFrame`（滚动截图自动抓帧） |
 | `capture:cancel` | R→M send | 关闭所有遮罩窗 |
 | `capture:init-data` | M→R send | `CaptureInitData`（全屏帧+显示器信息，遮罩窗就绪后推送） |
 | `export:copy` | R→M invoke | `{ dataURL }` → `void`（写剪贴板） |
@@ -132,8 +132,8 @@ snipmate/
 │     │  ├─ main.tsx
 │     │  ├─ CaptureApp.tsx                   # 遮罩流程编排（框选→标注→出口）
 │     │  ├─ SelectionOverlay.tsx             # 蒙版 + 框选/拖拽/8向调整
-│     │  ├─ ScrollCapturePanel.tsx           # P1 滚动截图控制条（逐帧捕获）
-│     │  └─ stitch.ts                        # 帧拼接算法（行哈希重叠检测）
+│     │  ├─ ScrollCapturePanel.tsx           # P1 右侧实时预览 + 导出工具条
+│     │  └─ stitch.ts                        # 容错重叠检测与 Canvas 增量拼接
 │     ├─ pin/
 │     │  ├─ index.html
 │     │  ├─ main.tsx
@@ -241,7 +241,7 @@ export interface AppSettings {
 ```ts
 export interface SnipAPI {
   startCapture(mode: CaptureMode): Promise<void>;
-  grabFrame(displayId: number): Promise<CaptureFrame>;     // 滚动截图逐帧
+  grabFrame(displayId: number, hideOverlay?: boolean): Promise<CaptureFrame>; // 滚动截图自动抓帧
   cancelCapture(): void;
   onCaptureInit(cb: (d: CaptureInitData) => void): () => void;
   copyImage(dataURL: string): Promise<void>;
@@ -415,7 +415,7 @@ sequenceDiagram
 | 1 | 取色器默认快捷键 | 不预设（避免冲突），仅托盘入口；设置面板可自定义 |
 | 2 | 框选是否允许跨显示器 | v1 不允许，单显示器内框选（每屏独立遮罩窗，激活即互斥），大幅简化坐标换算 |
 | 3 | 贴图缩放方式 | 窗口四角拖拽 + 滚轮按 10% 步进缩放，Ctrl+滚轮调透明度 |
-| 4 | 滚动截图入口交互 | 托盘"滚动截图"→ 框选一次区域 → 出现控制条（捕获/完成/取消），用户滚动后点"捕获"逐帧；v1 不做定时自动抓帧 |
+| 4 | 滚动截图入口交互 | 托盘或截图工具条滚动图标 → 框选区域 → 首帧立即预览；用户滚动下层页面，工具自动采集并实时更新右侧长图预览，复制/保存/贴图直接导出 |
 | 5 | 贴图窗口内存 | dataURL 常驻于窗口实例，不落盘；"复制"时重新合成含追加标注的图像 |
 | 6 | 文字标注输入 | Konva 文本双击进入 HTML textarea 覆盖编辑（Konva 官方模式） |
 

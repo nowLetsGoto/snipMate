@@ -26,8 +26,10 @@ mac:
   gatekeeperAssess: false
   entitlements: build/entitlements.mac.plist
   entitlementsInherit: build/entitlements.mac.plist
-  notarize:
-    teamId: ${APPLE_TEAM_ID}
+  # 公证是发布流程中的显式步骤，不在本地 dist 中强制调用 Apple 服务。
+  # 否则只要环境残留 APPLE_* 变量，electron-builder 就会联网公证并导致
+  # 无效凭据/网络错误阻断 DMG 生成。需要公证时在 CI 发布任务中单独开启。
+  notarize: false
   extendInfo:
     NSScreenCaptureUsageDescription: SnipMate 需要屏幕录制权限以进行截图与取色。
 win:
