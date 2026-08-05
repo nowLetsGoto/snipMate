@@ -18,6 +18,7 @@ export type IconName =
   | 'mosaic'
   | 'eraser'
   | 'scroll'
+  | 'translate'
   | 'copy'
   | 'pin'
   | 'save'
@@ -100,6 +101,13 @@ export function Icon({ name }: { name: IconName }): React.JSX.Element {
           <path d="m9 14 3 3 3-3" />
         </svg>
       )
+    case 'translate':
+      return (
+        <svg {...common}>
+          <path d="M5 5h8M9 3v2c0 4-2 7-5 9M5 9c1.4 2.2 3.2 3.8 5.4 4.9" />
+          <path d="m14 13 4-4 4 4M18 9v12" />
+        </svg>
+      )
     case 'copy':
       return (
         <svg {...common}>
@@ -160,6 +168,7 @@ export interface AnnotationToolbarProps {
   onUndo: () => void
   /** region 模式出口 */
   onScrollCapture?: () => void
+  onTranslate?: () => void
   onCopy?: () => void
   onPin?: () => void
   onSave?: () => void
@@ -182,6 +191,7 @@ export function AnnotationToolbar(props: AnnotationToolbarProps): React.JSX.Elem
     canUndo,
     onUndo,
     onScrollCapture,
+    onTranslate,
     onCopy,
     onPin,
     onSave,
@@ -277,6 +287,9 @@ export function AnnotationToolbar(props: AnnotationToolbarProps): React.JSX.Elem
         <>
           <button type="button" className="tool-btn" title="滚动截图" onClick={onScrollCapture}>
             <Icon name="scroll" />
+          </button>
+          <button type="button" className="tool-btn" title="直接翻译" onClick={onTranslate}>
+            <Icon name="translate" />
           </button>
           <button type="button" className="tool-btn" title="复制 (Ctrl+C / Enter)" onClick={onCopy}>
             <Icon name="copy" />

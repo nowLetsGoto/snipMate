@@ -14,12 +14,14 @@ import type {
   AnnotationStyle,
   AnnotationTool,
   CaptureInitData,
-  Rect
+  Rect,
+  TranslateResult
 } from '@shared/types'
 import type { CaptureCursorPayload } from '@shared/ipc'
 import { DEFAULT_SETTINGS } from '@shared/constants'
 import { AnnotationCanvas } from '@renderer/components/AnnotationCanvas'
 import { AnnotationToolbar } from '@renderer/components/AnnotationToolbar'
+import { TranslatePanel } from '@renderer/components/TranslatePanel'
 import { exportComposite, useAnnotations } from '@renderer/components/useAnnotations'
 import { ScrollCapturePanel, type ScrollCaptureStatus } from './ScrollCapturePanel'
 import { SelectionOverlay } from './SelectionOverlay'
@@ -29,13 +31,19 @@ import { screenRectOf, selectionForCursor } from './cursor-utils'
 
 type Phase = 'select' | 'annotate' | 'scroll'
 
-const TOOLBAR_WIDTH = 720
+// 工具条包含滚动截图 + 直接翻译两个出口；定位时预留完整宽度，避免新按钮
+// 被选区右侧屏幕边界裁掉。
+const TOOLBAR_WIDTH = 780
 const TOOLBAR_HEIGHT = 48
 const SCROLL_CAPTURE_INTERVAL = 420
 const SCROLL_PREVIEW_MAX_WIDTH = 220
 const SCROLL_PREVIEW_MIN_WIDTH = 120
 const SCROLL_TOOLBAR_WIDTH = 174
 const SCROLL_UI_GAP = 12
+const DIRECT_TRANSLATE_PANEL_WIDTH = 320
+const DIRECT_TRANSLATE_PANEL_MIN_HEIGHT = 180
+const DIRECT_TRANSLATE_PANEL_MAX_HEIGHT = 720
+const DIRECT_TRANSLATE_PANEL_GAP = 12
 
 function clamp(v: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, v))
@@ -115,6 +123,11 @@ function CaptureSession({
   const [previewVersion, setPreviewVersion] = useState(0)
   const [outputSize, setOutputSize] = useState({ width: 0, height: 0 })
   const [scrollStatus, setScrollStatus] = useState<ScrollCaptureStatus>('starting')
+  const [translate, setTranslate] = useState<{
+    open: boolean
+    loading: boolean
+    result: TranslateResult | null
+  }>({ open: false, loading: false, result: null })
 
   // 底图解码就绪标记：选区跟随阶段也可以先接收 Enter/F3，就绪后补跑
   const [baseReady, setBaseReady] = useState(false)
@@ -131,6 +144,8 @@ function CaptureSession({
   const scrollGenerationRef = useRef(0)
   const capturePromiseRef = useRef<Promise<void> | null>(null)
   const exportingRef = useRef(false)
+  const translateRequestRef = useRef(0)
+  const translatePendingRef = useRef(false)
   const phaseRef = useRef<Phase>(phase)
   phaseRef.current = phase
 
@@ -283,15 +298,58 @@ function CaptureSession({
     window.snip.cancelCapture()
   }, [init, selection, scaleFactor, composite])
 
+  /** 直接翻译当前选区，不创建贴图窗口。结果复用贴图翻译面板。 */
+  const translateSelection = useCallback(async (): Promise<void> => {
+    if (!selection) return
+    const requestId = ++translateRequestRef.current
+    setTranslate({ open: true, loading: true, result: null })
+
+    if (!baseReadyRef.current) {
+      translatePendingRef.current = true
+      prepareBaseCanvasRef.current?.()
+      return
+    }
+
+    try {
+      const dataURL = await composite()
+      if (!dataURL) throw new Error('截图内容尚未准备完成')
+      const result = await window.snip.translateImage(dataURL)
+      if (requestId === translateRequestRef.current) {
+        setTranslate({ open: true, loading: false, result })
+      }
+    } catch (error) {
+      if (requestId !== translateRequestRef.current) return
+      const message = error instanceof Error ? error.message : String(error)
+      setTranslate({
+        open: true,
+        loading: false,
+        result: { source: '', target: '', from: '', to: '', error: `翻译失败：${message}` }
+      })
+    }
+  }, [composite, selection])
+
+  useEffect(() => {
+    if (!baseReady || !translatePendingRef.current) return
+    translatePendingRef.current = false
+    void translateSelection()
+  }, [baseReady, translateSelection])
+
+  const closeTranslate = useCallback((): void => {
+    translateRequestRef.current++
+    translatePendingRef.current = false
+    setTranslate((current) => ({ ...current, open: false, loading: false }))
+  }, [])
+
   const doCancel = useCallback((): void => {
     // 丢弃解码窗口期内暂存的出口动作，避免 Esc 后底图就绪时又被补跑
     pendingActionRef.current = null
     setPendingAction(false)
     scrollGenerationRef.current++
     exportingRef.current = false
+    closeTranslate()
     window.snip.setIgnoreMouseEvents(false)
     window.snip.cancelCapture()
-  }, [])
+  }, [closeTranslate])
 
   // ---------- 滚动截图 ----------
 
@@ -362,6 +420,22 @@ function CaptureSession({
     }
   }, [selection, screenW, screenH])
 
+  const directTranslateLayout = useMemo(() => {
+    if (!selection) return null
+    const width = Math.min(DIRECT_TRANSLATE_PANEL_WIDTH, Math.max(180, screenW - 16))
+    const height = Math.min(
+      screenH - 16,
+      Math.max(DIRECT_TRANSLATE_PANEL_MIN_HEIGHT, Math.min(selection.height, DIRECT_TRANSLATE_PANEL_MAX_HEIGHT))
+    )
+    const rightLeft = selection.x + selection.width + DIRECT_TRANSLATE_PANEL_GAP
+    const leftLeft = selection.x - DIRECT_TRANSLATE_PANEL_GAP - width
+    const canUseRight = rightLeft + width <= screenW - 8
+    const canUseLeft = leftLeft >= 8
+    const left = canUseRight ? rightLeft : canUseLeft ? leftLeft : screenW - width - 8
+    const top = clamp(selection.y, 8, Math.max(8, screenH - height - 8))
+    return { left, top, width, height }
+  }, [selection, screenW, screenH])
+
   const syncStitchState = useCallback((): void => {
     const engine = stitchRef.current
     setFrameCount(engine.frameCount)
@@ -405,6 +479,7 @@ function CaptureSession({
       setPreviewVersion(0)
       setOutputSize({ width: 0, height: 0 })
       setScrollStatus('starting')
+      closeTranslate()
       window.snip.setIgnoreMouseEvents(true)
 
       const initial = (async (): Promise<void> => {
@@ -424,7 +499,7 @@ function CaptureSession({
         if (capturePromiseRef.current === initial) capturePromiseRef.current = null
       })
     },
-    [annotations, appendScrollFrame, init.frame.dataURL, physicalRegionFor]
+    [annotations, appendScrollFrame, closeTranslate, init.frame.dataURL, physicalRegionFor]
   )
 
   const captureScrollFrame = useCallback(
@@ -744,6 +819,7 @@ function CaptureSession({
             canUndo={annotations.canUndo}
             onUndo={annotations.undo}
             onScrollCapture={() => beginScrollCapture(selection)}
+            onTranslate={() => void translateSelection()}
             onCopy={() => requestExport('copy')}
             onPin={() => requestExport('pin')}
             onSave={() => requestExport('save')}
@@ -768,6 +844,22 @@ function CaptureSession({
           onPin={() => void scrollPin()}
           previewStyle={scrollLayout.previewStyle}
           toolbarStyle={scrollLayout.toolbarStyle}
+        />
+      )}
+
+      {phase === 'annotate' && translate.open && directTranslateLayout && (
+        <TranslatePanel
+          left={directTranslateLayout.left}
+          top={directTranslateLayout.top}
+          width={directTranslateLayout.width}
+          height={directTranslateLayout.height}
+          loading={translate.loading}
+          result={translate.result}
+          onClose={closeTranslate}
+          onOpenSettings={() => {
+            closeTranslate()
+            window.snip.openSettings()
+          }}
         />
       )}
 

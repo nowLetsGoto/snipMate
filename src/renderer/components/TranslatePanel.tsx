@@ -20,7 +20,7 @@ interface TranslatePanelProps {
   top: number
   width: number
   height: number
-  onResizeStart: (edge: TranslatePanelResizeEdge, event: React.PointerEvent<HTMLSpanElement>) => void
+  onResizeStart?: (edge: TranslatePanelResizeEdge, event: React.PointerEvent<HTMLSpanElement>) => void
   onClose: () => void
   onOpenSettings: () => void
 }
@@ -99,26 +99,27 @@ export function TranslatePanel({
       onMouseDown={(e) => e.stopPropagation()}
       onDoubleClick={(e) => e.stopPropagation()}
     >
-      {(
-        [
-          ['n', 'left-2 right-2 -top-1 h-2', 'ns-resize'],
-          ['s', 'bottom-1 left-2 right-2 h-2', 'ns-resize'],
-          ['e', 'right-1 top-2 bottom-2 w-2', 'ew-resize'],
-          ['w', 'left-1 top-2 bottom-2 w-2', 'ew-resize'],
-          ['ne', 'right-1 -top-1 h-3 w-3', 'nesw-resize'],
-          ['nw', 'left-1 -top-1 h-3 w-3', 'nwse-resize'],
-          ['se', 'bottom-1 right-1 h-3 w-3', 'nwse-resize'],
-          ['sw', 'bottom-1 left-1 h-3 w-3', 'nesw-resize']
-        ] as const
-      ).map(([edge, className, cursor]) => (
-        <span
-          key={edge}
-          aria-hidden="true"
-          className={`absolute z-40 ${className}`}
-          style={{ cursor }}
-          onPointerDown={(event) => onResizeStart(edge, event)}
-        />
-      ))}
+      {onResizeStart &&
+        (
+          [
+            ['n', 'left-2 right-2 -top-1 h-2', 'ns-resize'],
+            ['s', 'bottom-1 left-2 right-2 h-2', 'ns-resize'],
+            ['e', 'right-1 top-2 bottom-2 w-2', 'ew-resize'],
+            ['w', 'left-1 top-2 bottom-2 w-2', 'ew-resize'],
+            ['ne', 'right-1 -top-1 h-3 w-3', 'nesw-resize'],
+            ['nw', 'left-1 -top-1 h-3 w-3', 'nwse-resize'],
+            ['se', 'bottom-1 right-1 h-3 w-3', 'nwse-resize'],
+            ['sw', 'bottom-1 left-1 h-3 w-3', 'nesw-resize']
+          ] as const
+        ).map(([edge, className, cursor]) => (
+          <span
+            key={edge}
+            aria-hidden="true"
+            className={`absolute z-40 ${className}`}
+            style={{ cursor }}
+            onPointerDown={(event) => onResizeStart(edge, event)}
+          />
+        ))}
 
       {/* 头部 */}
       <div className="flex shrink-0 items-center justify-between px-3 pb-1 pt-2">
