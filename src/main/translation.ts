@@ -14,21 +14,78 @@ import { existsSync } from 'node:fs'
 import { copyFile, mkdir, rename, stat, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { app } from 'electron'
+import type { PSM } from 'tesseract.js'
 import { BAIDU_TRANSLATE_ENDPOINT } from '../shared/constants'
 import { buildBaiduQuery } from '../shared/translation'
 import type { AppSettings, TranslationSettings, TranslateResult } from '../shared/types'
+import { recognizeMacText } from './native-helper'
 
 /** OCR 语言包 */
 const TESS_LANGS = ['chi_sim', 'eng'] as const
 const TESS_LANG_STR = TESS_LANGS.join('+')
 const OCR_INIT_TIMEOUT_MS = 30_000
 const TRANSLATE_TIMEOUT_MS = 15_000
+type OcrLanguage = 'zh-Hans' | 'en-US' | 'auto'
 
 type TesseractModule = typeof import('tesseract.js')
 type TessWorker = Awaited<ReturnType<TesseractModule['createWorker']>>
 
 function errMsg(e: unknown): string {
   return e instanceof Error ? e.message : String(e)
+}
+
+function decodeDataUrl(dataURL: string): Buffer | null {
+  const comma = dataURL.indexOf(',')
+  if (comma < 0 || !/^data:image\/[\w.+-]+;base64$/i.test(dataURL.slice(0, comma))) return null
+  try {
+    return Buffer.from(dataURL.slice(comma + 1), 'base64')
+  } catch {
+    return null
+  }
+}
+
+/** PNG 头中的物理像素尺寸；未知格式返回 null。 */
+function pngSize(data: Buffer): { width: number; height: number } | null {
+  if (data.length < 24 || data.readUInt32BE(0) !== 0x89504e47 || data.readUInt32BE(4) !== 0x0d0a1a0a) {
+    return null
+  }
+  return { width: data.readUInt32BE(16), height: data.readUInt32BE(20) }
+}
+
+export function languageForTarget(targetLang: AppSettings['translation']['targetLang']): OcrLanguage {
+  if (targetLang === 'en') return 'zh-Hans'
+  if (targetLang === 'zh') return 'en-US'
+  return 'auto'
+}
+
+function tesseractLanguage(language: OcrLanguage): string {
+  if (language === 'zh-Hans') return 'chi_sim'
+  if (language === 'en-US') return 'eng'
+  return TESS_LANG_STR
+}
+
+export function pageSegmentationMode(data: Buffer | null): PSM {
+  const size = data ? pngSize(data) : null
+  if (!size || size.width <= 0 || size.height <= 0) return '3' as PSM
+  const ratio = size.width / size.height
+  if (ratio >= 3.2 && size.height <= 240) return '7' as PSM
+  if (ratio >= 1.6 && size.height <= 900) return '6' as PSM
+  return '3' as PSM
+}
+
+/** Tesseract 在中文字符之间常插入伪空格，翻译前应恢复自然文本。 */
+export function normalizeOcrText(value: string): string {
+  const lines = value
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(/[ \t\u00a0]+/g, ' ').trim())
+    .filter(Boolean)
+  return lines
+    .join('\n')
+    .replace(/([\u3400-\u9fff])\s+(?=[\u3400-\u9fff])/g, '$1')
+    .replace(/([\u3400-\u9fff])\s+([，。！？：；、）》】”’])/g, '$1$2')
+    .replace(/([（《【“‘])\s+([\u3400-\u9fff])/g, '$1$2')
+    .trim()
 }
 
 // ─── 路径解析 ──────────────────────────────────────────────
@@ -241,13 +298,36 @@ export class TranslationService {
   private async doTranslate(dataURL: string): Promise<TranslateResult> {
     const settings = this.getSettings().translation
     const targetLang = settings.targetLang ?? 'zh'
+    const ocrLanguage = languageForTarget(targetLang)
+    const imageBuffer = decodeDataUrl(dataURL)
 
     // 1) OCR
     let source: string
     try {
-      const worker = await this.ensureWorker()
-      const { data } = await worker.recognize(dataURL)
-      source = (data.text ?? '').replace(/[ \t]+\n/g, '\n').trim()
+      // macOS Vision 对中文 UI 文本的字形和抗锯齿处理明显优于通用 OCR，
+      // 且只传入当前源语言，避免中英文模型互相竞争。旧版 helper 或其他平台
+      // 返回 null 时继续使用 Tesseract，不改变跨平台能力。
+      const nativeSource = process.platform === 'darwin' && imageBuffer
+        ? await recognizeMacText(imageBuffer, ocrLanguage)
+        : null
+      const normalizedNativeSource = nativeSource === null ? '' : normalizeOcrText(nativeSource)
+      if (normalizedNativeSource) {
+        source = normalizedNativeSource
+      } else {
+        const worker = await this.ensureWorker()
+        if (typeof worker.reinitialize === 'function') {
+          await worker.reinitialize(tesseractLanguage(ocrLanguage), 1)
+        }
+        if (typeof worker.setParameters === 'function') {
+          await worker.setParameters({
+            tessedit_pageseg_mode: pageSegmentationMode(imageBuffer),
+            preserve_interword_spaces: '0',
+            user_defined_dpi: '300'
+          })
+        }
+        const { data } = await worker.recognize(dataURL)
+        source = normalizeOcrText(data.text ?? '')
+      }
     } catch (e) {
       return fail('', `OCR 失败：${errMsg(e)}`, targetLang)
     }

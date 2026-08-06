@@ -35,6 +35,8 @@ const result = spawnSync(
     'CoreGraphics',
     '-framework',
     'ImageIO',
+    '-framework',
+    'Vision',
     source,
     '-o',
     output

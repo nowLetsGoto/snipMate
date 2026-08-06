@@ -2,6 +2,7 @@
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
+#import <Vision/Vision.h>
 #include <node_api.h>
 #include <stdlib.h>
 #include <string.h>
@@ -55,6 +56,203 @@ static napi_value pngBufferFromImage(napi_env env, CGImageRef image) {
   napi_value buffer;
   napi_create_buffer_copy(env, data.length, data.bytes, NULL, &buffer);
   return buffer;
+}
+
+static NSString *recognitionLanguageFromCString(const char *language) {
+  if (language == NULL || strcmp(language, "auto") == 0) {
+    return nil;
+  }
+  if (strcmp(language, "zh-Hans") == 0) {
+    return @"zh-Hans";
+  }
+  if (strcmp(language, "en-US") == 0) {
+    return @"en-US";
+  }
+  return nil;
+}
+
+typedef struct {
+  napi_async_work work;
+  napi_deferred deferred;
+  void *imageBytes;
+  size_t imageLength;
+  char *language;
+  char *text;
+  const char *error;
+  bool errorOwned;
+} TextRecognitionWork;
+
+static void executeTextRecognition(napi_env env, void *data) {
+  (void)env;
+  TextRecognitionWork *job = data;
+  @autoreleasepool {
+    NSData *imageData = [NSData dataWithBytes:job->imageBytes length:job->imageLength];
+    CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)imageData, NULL);
+    if (source == NULL) {
+      job->error = "Vision OCR 无法读取图片";
+      return;
+    }
+
+    CGImageRef image = CGImageSourceCreateImageAtIndex(source, 0, NULL);
+    CFRelease(source);
+    if (image == NULL) {
+      job->error = "Vision OCR 无法解码图片";
+      return;
+    }
+
+    VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] init];
+    request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+    request.usesLanguageCorrection = YES;
+    NSString *language = recognitionLanguageFromCString(job->language);
+    request.recognitionLanguages = language != nil
+        ? @[language]
+        : @[@"zh-Hans", @"en-US"];
+
+    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc]
+        initWithCGImage:image options:@{}];
+    NSError *requestError = nil;
+    [handler performRequests:@[request] error:&requestError];
+    CGImageRelease(image);
+    if (requestError != nil) {
+      const char *message = requestError.localizedDescription.UTF8String;
+      job->error = strdup(message != NULL ? message : "Vision OCR 请求失败");
+      job->errorOwned = true;
+      return;
+    }
+
+    NSArray<VNRecognizedTextObservation *> *observations = request.results;
+    observations = [observations sortedArrayUsingComparator:
+        ^NSComparisonResult(VNRecognizedTextObservation *left,
+                            VNRecognizedTextObservation *right) {
+      CGFloat leftTop = CGRectGetMaxY(left.boundingBox);
+      CGFloat rightTop = CGRectGetMaxY(right.boundingBox);
+      if (fabs(leftTop - rightTop) > 0.02) {
+        return leftTop > rightTop ? NSOrderedAscending : NSOrderedDescending;
+      }
+      CGFloat leftX = CGRectGetMinX(left.boundingBox);
+      CGFloat rightX = CGRectGetMinX(right.boundingBox);
+      if (fabs(leftX - rightX) < 0.002) return NSOrderedSame;
+      return leftX < rightX ? NSOrderedAscending : NSOrderedDescending;
+    }];
+
+    NSMutableString *recognized = [NSMutableString string];
+    for (VNRecognizedTextObservation *observation in observations) {
+      VNRecognizedText *candidate = [[observation topCandidates:1] firstObject];
+      NSString *text = candidate.string;
+      if (text.length == 0) continue;
+      if (recognized.length > 0) [recognized appendString:@"\n"];
+      [recognized appendString:text];
+    }
+    job->text = strdup(recognized.UTF8String ?: "");
+  }
+}
+
+static void cleanupTextRecognitionWork(napi_env env, TextRecognitionWork *job) {
+  free(job->imageBytes);
+  free(job->language);
+  free(job->text);
+  if (job->errorOwned) {
+    free((void *)job->error);
+  }
+  if (env != NULL && job->work != NULL) {
+    (void)napi_delete_async_work(env, job->work);
+  }
+  free(job);
+}
+
+static void rejectTextRecognitionWork(napi_env env, TextRecognitionWork *job, const char *text) {
+  napi_value message;
+  napi_value error;
+  if (napi_create_string_utf8(env, text ?: "Vision OCR 失败", NAPI_AUTO_LENGTH, &message) != napi_ok) return;
+  if (napi_create_error(env, NULL, message, &error) != napi_ok) return;
+  (void)napi_reject_deferred(env, job->deferred, error);
+}
+
+static void completeTextRecognition(napi_env env, napi_status status, void *data) {
+  TextRecognitionWork *job = data;
+  if (env == NULL || status == napi_cancelled) {
+    cleanupTextRecognitionWork(env, job);
+    return;
+  }
+  if (status != napi_ok || job->error != NULL) {
+    rejectTextRecognitionWork(
+        env, job, job->error != NULL ? job->error : "Vision OCR 异步任务失败");
+  } else {
+    napi_value result;
+    if (napi_create_string_utf8(env, job->text ?: "", NAPI_AUTO_LENGTH, &result) == napi_ok) {
+      (void)napi_resolve_deferred(env, job->deferred, result);
+    } else {
+      rejectTextRecognitionWork(env, job, "Vision OCR 结果编码失败");
+    }
+  }
+  cleanupTextRecognitionWork(env, job);
+}
+
+static napi_value recognizeTextAsync(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value argv[2];
+  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  if (argc != 2) {
+    napi_throw_type_error(env, NULL, "recognizeTextAsync requires an image buffer and language");
+    return undefinedValue(env);
+  }
+
+  bool isBuffer = false;
+  void *imageBytes = NULL;
+  size_t imageLength = 0;
+  if (napi_is_buffer(env, argv[0], &isBuffer) != napi_ok || !isBuffer ||
+      napi_get_buffer_info(env, argv[0], &imageBytes, &imageLength) != napi_ok ||
+      imageBytes == NULL || imageLength == 0) {
+    napi_throw_type_error(env, NULL, "invalid OCR image buffer");
+    return undefinedValue(env);
+  }
+
+  size_t languageLength = 0;
+  if (napi_get_value_string_utf8(env, argv[1], NULL, 0, &languageLength) != napi_ok) {
+    napi_throw_type_error(env, NULL, "invalid OCR language");
+    return undefinedValue(env);
+  }
+
+  TextRecognitionWork *job = calloc(1, sizeof(TextRecognitionWork));
+  if (job == NULL) {
+    napi_throw_error(env, NULL, "unable to allocate Vision OCR work");
+    return undefinedValue(env);
+  }
+  job->imageBytes = malloc(imageLength);
+  job->language = malloc(languageLength + 1);
+  if (job->imageBytes == NULL || job->language == NULL) {
+    free(job->imageBytes);
+    free(job->language);
+    free(job);
+    napi_throw_error(env, NULL, "unable to allocate Vision OCR input");
+    return undefinedValue(env);
+  }
+  memcpy(job->imageBytes, imageBytes, imageLength);
+  job->imageLength = imageLength;
+  (void)napi_get_value_string_utf8(env, argv[1], job->language, languageLength + 1, &languageLength);
+
+  napi_value promise;
+  napi_value resourceName;
+  if (napi_create_string_utf8(env, "SnipMateVisionOCR", NAPI_AUTO_LENGTH, &resourceName) != napi_ok ||
+      napi_create_promise(env, &job->deferred, &promise) != napi_ok) {
+    free(job->imageBytes);
+    free(job->language);
+    free(job);
+    napi_throw_error(env, NULL, "unable to initialize Vision OCR promise");
+    return undefinedValue(env);
+  }
+
+  napi_status status = napi_create_async_work(
+      env, NULL, resourceName, executeTextRecognition, completeTextRecognition, job, &job->work);
+  if (status != napi_ok || napi_queue_async_work(env, job->work) != napi_ok) {
+    if (job->work != NULL) (void)napi_delete_async_work(env, job->work);
+    free(job->imageBytes);
+    free(job->language);
+    free(job);
+    napi_throw_error(env, NULL, "unable to queue Vision OCR work");
+    return undefinedValue(env);
+  }
+  return promise;
 }
 
 static napi_value listWindows(napi_env env, napi_callback_info info) {
@@ -404,9 +602,10 @@ static napi_value init(napi_env env, napi_value exports) {
     { "captureDisplay", NULL, captureDisplay, NULL, NULL, NULL, napi_default, NULL },
     { "captureDisplayAsync", NULL, captureDisplayAsync, NULL, NULL, NULL, napi_default, NULL },
     { "captureDisplayBelowWindow", NULL, captureDisplayBelowWindow, NULL, NULL, NULL, napi_default, NULL },
-    { "captureDisplayBelowWindowAsync", NULL, captureDisplayBelowWindowAsync, NULL, NULL, NULL, napi_default, NULL }
+    { "captureDisplayBelowWindowAsync", NULL, captureDisplayBelowWindowAsync, NULL, NULL, NULL, napi_default, NULL },
+    { "recognizeTextAsync", NULL, recognizeTextAsync, NULL, NULL, NULL, napi_default, NULL }
   };
-  napi_define_properties(env, exports, 5, properties);
+  napi_define_properties(env, exports, 6, properties);
   return exports;
 }
 

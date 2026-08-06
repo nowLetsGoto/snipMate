@@ -10,6 +10,8 @@ interface MacNativeAddon {
   listWindows: () => RawWindow[]
   captureDisplay: (displayId: number) => Buffer
   captureDisplayAsync?: (displayId: number) => Promise<Buffer>
+  /** macOS Vision OCR；失败时由翻译服务回退到 Tesseract。 */
+  recognizeTextAsync?: (image: Buffer, language: 'zh-Hans' | 'en-US' | 'auto') => Promise<string>
   /**
    * 从指定 Electron 原生窗口之下抓取显示器内容。
    * 仅新版 macOS helper 提供；旧的已安装 helper 会自然降级。
@@ -47,6 +49,24 @@ export function loadMacNativeAddon(): MacNativeAddon | null {
 
 export function hasMacNativeAddon(): boolean {
   return loadMacNativeAddon() !== null
+}
+
+/**
+ * 使用 macOS Vision 识别图片文字。
+ * 返回 null 表示当前平台/旧版 helper 不支持或 Vision 执行失败，调用方应回退。
+ */
+export async function recognizeMacText(
+  image: Buffer,
+  language: 'zh-Hans' | 'en-US' | 'auto'
+): Promise<string | null> {
+  try {
+    const recognize = loadMacNativeAddon()?.recognizeTextAsync
+    if (!recognize) return null
+    return await recognize(image, language)
+  } catch (error) {
+    console.warn('[SnipMate] macOS Vision OCR failed, falling back to Tesseract:', error)
+    return null
+  }
 }
 
 /** 新版 helper 是否支持在可见遮罩窗下方无闪烁抓屏。 */

@@ -11,6 +11,9 @@ const mockState = vi.hoisted(() => {
     appPath: `${root}/app`,
     userDataPath: `${root}/user-data`,
     recognize: vi.fn(),
+    reinitialize: vi.fn(),
+    setParameters: vi.fn(),
+    recognizeMacText: vi.fn(),
     terminate: vi.fn(),
     createWorker: vi.fn()
   }
@@ -27,10 +30,21 @@ vi.mock('tesseract.js', () => ({
   createWorker: mockState.createWorker
 }))
 
-import { TranslationService } from '../src/main/translation'
+vi.mock('../src/main/native-helper', () => ({
+  recognizeMacText: mockState.recognizeMacText
+}))
+
+import {
+  languageForTarget,
+  normalizeOcrText,
+  pageSegmentationMode,
+  TranslationService
+} from '../src/main/translation'
 
 const worker = {
   recognize: mockState.recognize,
+  reinitialize: mockState.reinitialize,
+  setParameters: mockState.setParameters,
   terminate: mockState.terminate
 }
 
@@ -69,6 +83,9 @@ beforeAll(async () => {
 beforeEach(async () => {
   await rm(mockState.userDataPath, { recursive: true, force: true })
   mockState.recognize.mockReset().mockResolvedValue({ data: { text: '  hello world  ' } })
+  mockState.reinitialize.mockReset().mockResolvedValue(undefined)
+  mockState.setParameters.mockReset().mockResolvedValue(undefined)
+  mockState.recognizeMacText.mockReset().mockResolvedValue(null)
   mockState.terminate.mockReset().mockResolvedValue(undefined)
   mockState.createWorker.mockReset().mockResolvedValue(worker)
 })
@@ -79,6 +96,30 @@ afterEach(() => {
 
 afterAll(async () => {
   await rm(mockState.root, { recursive: true, force: true })
+})
+
+describe('OCR 语言与文本归一化', () => {
+  it('按目标语言选择单语 Vision/Tesseract 源语言', () => {
+    expect(languageForTarget('en')).toBe('zh-Hans')
+    expect(languageForTarget('zh')).toBe('en-US')
+    expect(languageForTarget('ja')).toBe('auto')
+  })
+
+  it('横向短选区使用单行分割，其他图片保留通用模式', () => {
+    const png = Buffer.alloc(24)
+    png.writeUInt32BE(0x89504e47, 0)
+    png.writeUInt32BE(0x0d0a1a0a, 4)
+    png.writeUInt32BE(138, 16)
+    png.writeUInt32BE(30, 20)
+    expect(pageSegmentationMode(png)).toBe('7')
+    expect(pageSegmentationMode(null)).toBe('3')
+  })
+
+  it('移除中文字符之间的 OCR 伪空格，同时保留英文单词间空格', () => {
+    expect(normalizeOcrText('已 完 成 翻 译 方 向 功 能\r\nhello  world')).toBe(
+      '已完成翻译方向功能\nhello world'
+    )
+  })
 })
 
 describe('TranslationService OCR 初始化', () => {
@@ -109,6 +150,12 @@ describe('TranslationService OCR 初始化', () => {
     })
     expect(options).not.toHaveProperty('langPath')
     expect(options.workerPath).toMatch(/tesseract\.js.+worker-script.+node.+index\.js$/)
+    expect(mockState.reinitialize).toHaveBeenCalledWith('eng', 1)
+    expect(mockState.setParameters).toHaveBeenCalledWith({
+      tessedit_pageseg_mode: '3',
+      preserve_interword_spaces: '0',
+      user_defined_dpi: '300'
+    })
     expect(
       await readFile(join(mockState.userDataPath, 'tessdata', 'eng.traineddata'))
     ).toEqual(Buffer.from([0x1f, 0x8b, 2]))
@@ -125,6 +172,38 @@ describe('TranslationService OCR 初始化', () => {
     expect(body.get('q')).toBe('hello world')
     expect(body.get('appid')).toBe('test-app-id')
     expect(body.get('to')).toBe('zh')
+  })
+
+  it('macOS Vision 有结果时优先使用原文，不再经过 Tesseract 二次误识别', async () => {
+    mockState.recognizeMacText.mockResolvedValue('已完成翻译方向功能')
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse({ from: 'zh', trans_result: [{ src: '已完成翻译方向功能', dst: 'Translation direction complete' }] })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const service = new TranslationService(() => settings('test-app-id', 'test-app-key', 'en'))
+    const result = await service.translateImage('data:image/png;base64,AA==')
+
+    expect(result.source).toBe('已完成翻译方向功能')
+    expect(result.target).toBe('Translation direction complete')
+    expect(mockState.recognizeMacText).toHaveBeenCalledWith(expect.any(Buffer), 'zh-Hans')
+    expect(mockState.createWorker).not.toHaveBeenCalled()
+  })
+
+  it('Vision 冷启动返回空结果时回退到 Tesseract，而不是返回空原文', async () => {
+    mockState.recognizeMacText.mockResolvedValue('')
+    mockState.recognize.mockResolvedValue({ data: { text: '已 完 成 翻 译 方 向 功 能' } })
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse({ from: 'zh', trans_result: [{ src: '已完成翻译方向功能', dst: 'Translation direction complete' }] })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const service = new TranslationService(() => settings('test-app-id', 'test-app-key', 'en'))
+    const result = await service.translateImage('data:image/png;base64,AA==')
+
+    expect(result.source).toBe('已完成翻译方向功能')
+    expect(mockState.createWorker).toHaveBeenCalledTimes(1)
+    expect(mockState.reinitialize).toHaveBeenCalledWith('chi_sim', 1)
   })
 
   it('发现残缺缓存时重新复制完整语言包，而不是永久复用坏文件', async () => {
