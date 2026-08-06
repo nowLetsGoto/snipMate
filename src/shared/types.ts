@@ -45,6 +45,8 @@ export interface CaptureFrame {
 /** 遮罩窗初始化数据（主进程推送） */
 export interface CaptureInitData {
   mode: CaptureMode
+  /** 每次激活遮罩窗都递增，用于区分同一会话的多次跨屏呈现。 */
+  presentationId?: number
   /** 本遮罩窗所在显示器的全屏帧 */
   frame: CaptureFrame
   /**

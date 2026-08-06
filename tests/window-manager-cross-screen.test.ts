@@ -21,7 +21,7 @@ import { BrowserWindow, screen, SECONDARY_DISPLAY } from './stubs/electron'
 import type { FakeDisplay } from './stubs/electron'
 import { WindowManager } from '../src/main/windows/manager'
 import { WINDOW_ID } from '../src/shared/constants'
-import type { CaptureFrame } from '../src/shared/types'
+import type { CaptureFrame, CaptureInitData } from '../src/shared/types'
 import type { CaptureWindowContext } from '../src/main/windows/capture-window'
 
 const PRIMARY: FakeDisplay = {
@@ -49,6 +49,14 @@ function stubWin(wm: WindowManager, displayId: number): BrowserWindow {
 /** 模拟渲染层 did-finish-load：触发 createCaptureWindow 内注册的 onReady → markCaptureReady */
 function markReady(win: BrowserWindow): void {
   win.webContents.emit('did-finish-load')
+}
+
+function latestInit(win: BrowserWindow): CaptureInitData {
+  const init = win.webContents.sent
+    .filter((entry) => entry.channel === 'capture:init-data')
+    .at(-1)?.payload as CaptureInitData | undefined
+  if (!init) throw new Error('遮罩窗未收到 capture:init-data')
+  return init
 }
 
 /** 两个显示器：主屏 + 副屏（起源点 x:1920，用于验证窗位被修正到副屏几何） */
@@ -82,7 +90,10 @@ describe('WindowManager.switchActiveDisplay 跨屏重激活（副屏交互失效
     const primary = stubWin(wm, 1)
     const secondary = stubWin(wm, 2)
     expect(primary.isVisible()).toBe(true) // 会话开始时主屏激活
-    expect(secondary.isVisible()).toBe(false) // 副屏预置隐藏
+    expect(primary.opacity).toBe(1)
+    expect(secondary.isVisible()).toBe(true) // 副屏 ordered-in 常驻
+    expect(secondary.opacity).toBe(0)
+    expect(secondary.ignoreMouseEvents).toBe(true)
 
     // 记录切换前副屏调用时序，仅校验本轮新增调用
     const before = secondary.calls.length
@@ -94,20 +105,27 @@ describe('WindowManager.switchActiveDisplay 跨屏重激活（副屏交互失效
 
     // 核心不变量：目标窗绝不能被先 hide 再 show（否则 macOS 上丢鼠标事件）
     expect(switchCalls).not.toContain('hide')
-    // 跨屏后副屏：先按副屏几何重设窗位 → 复位鼠标穿透（保证能收 mousedown/mousemove）
-    // → show + focus。注意全程无 hide，规避 hide→show 往返。
-    expect(switchCalls).toEqual(['setBounds', 'ignoreMouse:false', 'show', 'focus'])
+    // 跨屏后副屏只恢复可聚焦/鼠标交互并 focus，全程无 hide/show。
+    expect(switchCalls).toEqual([
+      'setBounds',
+      'focusable:true',
+      'ignoreMouse:false',
+      'focus'
+    ])
     // 透明置顶窗不得处于鼠标穿透态，否则手动框选收不到 mousemove
     expect(secondary.ignoreMouseEvents).toBe(false)
     // 窗位必须被修正到副屏真实几何（含副屏原点偏移）
     expect(secondary.bounds).toEqual({ x: 1920, y: 0, width: 1440, height: 900 })
-    // 切换结果：副屏可见、主屏隐藏（其余屏必须让位）
+    // 切换结果：副屏激活，主屏仍 ordered-in 但透明且穿透。
     expect(secondary.isVisible()).toBe(true)
-    expect(primary.isVisible()).toBe(false)
+    expect(secondary.opacity).toBe(1)
+    expect(primary.isVisible()).toBe(true)
+    expect(primary.opacity).toBe(0)
+    expect(primary.ignoreMouseEvents).toBe(true)
     expect(ok).toBe(true)
   })
 
-  it('渲染层就绪：被切走的「原主屏」确实被隐藏并复位鼠标穿透（不干扰切换判定）', () => {
+  it('渲染层就绪：被切走的原主屏被透明停放且不再 orderOut', () => {
     withDualScreens(wm)
     for (const win of BrowserWindow.instances) markReady(win)
 
@@ -124,10 +142,72 @@ describe('WindowManager.switchActiveDisplay 跨屏重激活（副屏交互失效
     wm.switchActiveDisplay(2, { windows: [], cursor: { x: 100, y: 100 } })
 
     const switchCalls = primary.calls.slice(before)
-    // 原主屏应在本轮被隐藏；其 setIgnoreMouseEvents(false) 复位不应落在目标窗上
-    expect(switchCalls).toContain('hide')
-    expect(switchCalls).toContain('ignoreMouse:false')
-    expect(primary.isVisible()).toBe(false)
+    expect(switchCalls).not.toContain('hide')
+    expect(switchCalls).not.toContain('show')
+    expect(switchCalls).toContain('ignoreMouse:true')
+    expect(switchCalls).toContain('focusable:false')
+    expect(primary.isVisible()).toBe(true)
+    expect(primary.opacity).toBe(0)
+    expect(primary.ignoreMouseEvents).toBe(true)
+    expect(primary.focusable).toBe(false)
+  })
+
+  it('同一会话跨屏切回会生成新 presentationId，旧 ACK 不能解锁新抓屏', async () => {
+    withDualScreens(wm)
+    for (const win of BrowserWindow.instances) markReady(win)
+
+    const frames = [frameOf(PRIMARY), frameOf(SECONDARY_DISPLAY)]
+    wm.createCaptureWindows('region', frames, [
+      { windows: [], cursor: { x: 10, y: 10 } },
+      { windows: [], cursor: null }
+    ])
+
+    const primary = stubWin(wm, PRIMARY.id)
+    const secondary = stubWin(wm, SECONDARY_DISPLAY.id)
+    const firstPrimaryId = latestInit(primary).presentationId!
+    const firstPrimaryPresentation = wm.waitForCapturePresentation(PRIMARY.id, 0)
+
+    expect(
+      wm.switchActiveDisplay(SECONDARY_DISPLAY.id, {
+        windows: [],
+        cursor: { x: 100, y: 100 }
+      })
+    ).toBe(true)
+    await expect(firstPrimaryPresentation).resolves.toBe(false)
+
+    const secondaryId = latestInit(secondary).presentationId!
+    const secondaryPresentation = wm.waitForCapturePresentation(SECONDARY_DISPLAY.id, 0)
+    expect(
+      wm.resolveCapturePresentation(secondary as unknown as Electron.BrowserWindow, {
+        displayId: SECONDARY_DISPLAY.id,
+        capturedAt: 0,
+        presentationId: secondaryId
+      })
+    ).toBe(true)
+    await expect(secondaryPresentation).resolves.toBe(true)
+
+    expect(
+      wm.switchActiveDisplay(PRIMARY.id, { windows: [], cursor: { x: 20, y: 20 } })
+    ).toBe(true)
+    const secondPrimaryId = latestInit(primary).presentationId!
+    expect(secondPrimaryId).not.toBe(firstPrimaryId)
+    const secondPrimaryPresentation = wm.waitForCapturePresentation(PRIMARY.id, 0)
+
+    expect(
+      wm.resolveCapturePresentation(primary as unknown as Electron.BrowserWindow, {
+        displayId: PRIMARY.id,
+        capturedAt: 0,
+        presentationId: firstPrimaryId
+      })
+    ).toBe(false)
+    expect(
+      wm.resolveCapturePresentation(primary as unknown as Electron.BrowserWindow, {
+        displayId: PRIMARY.id,
+        capturedAt: 0,
+        presentationId: secondPrimaryId
+      })
+    ).toBe(true)
+    await expect(secondPrimaryPresentation).resolves.toBe(true)
   })
 
   it('渲染层未就绪：跨屏切换如实返回 false（让光标轮询重试），且目标窗仍不被隐藏', () => {
@@ -166,7 +246,9 @@ describe('WindowManager.switchActiveDisplay 跨屏重激活（副屏交互失效
     expect(ok).toBe(false)
 
     const secondary = stubWin(wm, 2)
-    // 仅预创建的池窗存在，跨屏不应对其做显隐切换
-    expect(secondary.isVisible()).toBe(false)
+    // 仅预创建的池窗透明常驻，跨屏不应激活它。
+    expect(secondary.isVisible()).toBe(true)
+    expect(secondary.opacity).toBe(0)
+    expect(secondary.ignoreMouseEvents).toBe(true)
   })
 })

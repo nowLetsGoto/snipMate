@@ -7,6 +7,7 @@ import { IPC } from '../shared/ipc'
 import type {
   CaptureCursorPayload,
   CaptureHotkeyPayload,
+  CapturePresentedPayload,
   ExportSaveResult,
   PermissionStatusResult,
   PinCreateResult,
@@ -38,14 +39,17 @@ const api: SnipAPI = {
   startCapture(mode: CaptureMode): Promise<void> {
     return ipcRenderer.invoke(IPC.CaptureStart, { mode })
   },
-  grabFrame(displayId: number, hideOverlay = false): Promise<CaptureFrame> {
-    return ipcRenderer.invoke(IPC.CaptureFrame, { displayId, hideOverlay })
+  grabFrame(displayId: number, capturedAt: number, hideOverlay = false): Promise<CaptureFrame> {
+    return ipcRenderer.invoke(IPC.CaptureFrame, { displayId, capturedAt, hideOverlay })
   },
   cancelCapture(): void {
     ipcRenderer.send(IPC.CaptureCancel)
   },
   onCaptureInit(cb: (d: CaptureInitData) => void): () => void {
     return subscribe(IPC.CaptureInitData, cb)
+  },
+  notifyCapturePresented(payload: CapturePresentedPayload): void {
+    ipcRenderer.send(IPC.CapturePresented, payload)
   },
   onCaptureReset(cb: () => void): () => void {
     return subscribe(IPC.CaptureReset, cb)

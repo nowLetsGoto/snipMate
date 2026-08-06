@@ -9,11 +9,16 @@ const ADDON_NAME = 'snipmate-native.node'
 interface MacNativeAddon {
   listWindows: () => RawWindow[]
   captureDisplay: (displayId: number) => Buffer
+  captureDisplayAsync?: (displayId: number) => Promise<Buffer>
   /**
    * 从指定 Electron 原生窗口之下抓取显示器内容。
    * 仅新版 macOS helper 提供；旧的已安装 helper 会自然降级。
    */
   captureDisplayBelowWindow?: (displayId: number, nativeWindowHandle: Buffer) => Buffer
+  captureDisplayBelowWindowAsync?: (
+    displayId: number,
+    nativeWindowHandle: Buffer
+  ) => Promise<Buffer>
 }
 
 let resolvedAddon: MacNativeAddon | null | undefined
@@ -44,6 +49,11 @@ export function hasMacNativeAddon(): boolean {
   return loadMacNativeAddon() !== null
 }
 
+/** 新版 helper 是否支持在可见遮罩窗下方无闪烁抓屏。 */
+export function canCaptureMacDisplayBelowWindow(): boolean {
+  return typeof loadMacNativeAddon()?.captureDisplayBelowWindowAsync === 'function'
+}
+
 export function listMacWindows(): RawWindow[] | null {
   try {
     return loadMacNativeAddon()?.listWindows() ?? null
@@ -52,9 +62,9 @@ export function listMacWindows(): RawWindow[] | null {
   }
 }
 
-export function captureMacDisplay(displayId: number): Buffer | null {
+export async function captureMacDisplay(displayId: number): Promise<Buffer | null> {
   try {
-    return loadMacNativeAddon()?.captureDisplay(displayId) ?? null
+    return (await loadMacNativeAddon()?.captureDisplayAsync?.(displayId)) ?? null
   } catch {
     return null
   }
@@ -67,12 +77,16 @@ export function captureMacDisplay(displayId: number): Buffer | null {
  * `setOpacity(0)` 排除它，界面会按采样周期闪烁。CoreGraphics 的
  * `OnScreenBelowWindow` 可以直接排除该窗口，UI 因而保持稳定可见。
  */
-export function captureMacDisplayBelowWindow(
+export async function captureMacDisplayBelowWindow(
   displayId: number,
   nativeWindowHandle: Buffer
-): Buffer | null {
+): Promise<Buffer | null> {
   try {
-    return loadMacNativeAddon()?.captureDisplayBelowWindow?.(displayId, nativeWindowHandle) ?? null
+    const addon = loadMacNativeAddon()
+    if (addon?.captureDisplayBelowWindowAsync) {
+      return await addon.captureDisplayBelowWindowAsync(displayId, nativeWindowHandle)
+    }
+    return null
   } catch {
     return null
   }

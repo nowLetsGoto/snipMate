@@ -8,6 +8,7 @@ import { IPC } from '../shared/ipc'
 import type {
   CaptureFramePayload,
   CaptureIgnoreMousePayload,
+  CapturePresentedPayload,
   CaptureStartPayload,
   ExportCopyPayload,
   ExportSavePayload,
@@ -18,7 +19,13 @@ import type {
   PinUpdatePayload,
   TranslateImagePayload
 } from '../shared/ipc'
-import type { AppSettings, ColorSample, PinCreatePayload, TranslateResult } from '../shared/types'
+import type {
+  AppSettings,
+  CaptureFrame,
+  ColorSample,
+  PinCreatePayload,
+  TranslateResult
+} from '../shared/types'
 import type { CaptureService } from './capture'
 import type { SettingsStore } from './settings'
 import type { ShortcutManager } from './shortcuts'
@@ -65,28 +72,62 @@ export class IpcRouter {
     })
 
     ipcMain.handle(IPC.CaptureFrame, async (event, payload: CaptureFramePayload) => {
+      const captureWindow = BrowserWindow.fromWebContents(event.sender)
+      const isCurrentSession = (): boolean =>
+        !!captureWindow &&
+        !captureWindow.isDestroyed() &&
+        windowManager.isCurrentCaptureSession(
+          captureWindow,
+          payload.displayId,
+          payload.capturedAt
+        )
+      if (!captureWindow || !isCurrentSession()) throw new Error('截图会话已结束')
+      const captureSignal = windowManager.getCaptureSessionSignal(
+        captureWindow,
+        payload.displayId,
+        payload.capturedAt
+      )
+      if (!captureSignal) throw new Error('截图会话已结束')
+      const grabFallbackFrame = async (): Promise<CaptureFrame> => {
+        const fallback = await captureService.grabDisplayForSession(
+          payload.displayId,
+          captureSignal
+        )
+        if (!isCurrentSession()) throw new Error('截图会话已结束')
+        if (fallback.status === 'captured') return fallback.frame
+        if (fallback.status === 'cancelled') {
+          throw new Error('本次滚动帧已被更新的抓屏请求替代')
+        }
+        throw new Error('无法捕获当前显示器')
+      }
+
       // macOS 正常路径：直接从这个全屏遮罩窗之下采集，既能排除选区/预览控件，
       // 又不必每 420ms 将整窗设为透明，避免用户看到界面周期性跳动。
       if (payload.hideOverlay) {
-        const captureWindow = BrowserWindow.fromWebContents(event.sender)
-        if (captureWindow && !captureWindow.isDestroyed()) {
-          const cleanFrame = captureService.grabDisplayBelowWindow(
-            payload.displayId,
-            captureWindow.getNativeWindowHandle()
-          )
-          if (cleanFrame) return cleanFrame
+        const cleanCapture = await captureService.grabDisplayBelowWindow(
+          payload.displayId,
+          captureWindow.getNativeWindowHandle(),
+          captureSignal
+        )
+        if (!isCurrentSession()) throw new Error('截图会话已结束')
+        if (cleanCapture.status === 'captured') return cleanCapture.frame
+        if (cleanCapture.status === 'cancelled') {
+          throw new Error('本次滚动帧已被更新的抓屏请求替代')
         }
       }
 
       // 兼容降级：旧版 native helper / 非 macOS 平台仍使用原策略，优先保证
       // 长图内容不包含截图自身 UI。正式 macOS 包会在 build:native 后走上面的无闪烁路径。
-      if (!payload.hideOverlay) return captureService.grabDisplay(payload.displayId)
+      if (!payload.hideOverlay) {
+        return grabFallbackFrame()
+      }
       windowManager.setCaptureWindowsOpacity(0)
       await delay(32)
+      if (!isCurrentSession()) throw new Error('截图会话已结束')
       try {
-        return await captureService.grabDisplay(payload.displayId)
+        return await grabFallbackFrame()
       } finally {
-        windowManager.setCaptureWindowsOpacity(1)
+        if (isCurrentSession()) windowManager.setCaptureWindowsOpacity(1)
       }
     })
 
@@ -95,9 +136,14 @@ export class IpcRouter {
       actions.endCapture()
     })
 
+    ipcMain.on(IPC.CapturePresented, (event, payload: CapturePresentedPayload) => {
+      const senderWindow = BrowserWindow.fromWebContents(event.sender)
+      if (senderWindow) windowManager.resolveCapturePresentation(senderWindow, payload)
+    })
+
     ipcMain.on(IPC.CaptureSetIgnoreMouse, (e, payload: CaptureIgnoreMousePayload) => {
       const win = BrowserWindow.fromWebContents(e.sender)
-      win?.setIgnoreMouseEvents(payload.ignore, { forward: true })
+      if (win) windowManager.setCaptureWindowIgnoreMouse(win, payload.ignore)
     })
 
     // ---------- 导出 ----------

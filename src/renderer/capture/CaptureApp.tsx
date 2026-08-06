@@ -9,7 +9,7 @@
  *     同一会话内跨屏来回切换时帧时间戳不变 → 不重挂载 → 不重复解码底图。
  *   - CaptureSession：单次截图会话的全部交互与状态。
  */
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type {
   AnnotationStyle,
   AnnotationTool,
@@ -25,6 +25,8 @@ import { TranslatePanel } from '@renderer/components/TranslatePanel'
 import { exportComposite, useAnnotations } from '@renderer/components/useAnnotations'
 import { ScrollCapturePanel, type ScrollCaptureStatus } from './ScrollCapturePanel'
 import { SelectionOverlay } from './SelectionOverlay'
+import { scheduleCapturePresented } from './presentation-ack'
+import { ScrollStartGate } from './scroll-start-gate'
 import { StitchEngine, cropFrameToRegion } from './stitch'
 import { selectionForPoint } from './selection-utils'
 import { screenRectOf, selectionForCursor } from './cursor-utils'
@@ -63,6 +65,9 @@ function defaultFileName(): string {
 export function CaptureApp(): React.JSX.Element {
   const ctx = useMemo(() => window.snip.getWindowContext(), [])
   const [init, setInit] = useState<CaptureInitData | null>(null)
+  const presentationDisplayId = init?.frame.displayId
+  const presentationCapturedAt = init?.frame.capturedAt
+  const presentationId = init?.presentationId
 
   useEffect(() => {
     const offInit = window.snip.onCaptureInit((d) => {
@@ -74,6 +79,23 @@ export function CaptureApp(): React.JSX.Element {
       offReset()
     }
   }, [ctx.displayId])
+
+  // 与当前会话 token 绑定：只有 React 已把定位层提交到 DOM，并且
+  // Chromium 真正跨过两个合成帧后才通知主进程。更换 token / Esc reset
+  // 会通过 layout-effect cleanup 取消旧回调，不会让上一轮 F1 误解锁下一轮。
+  useLayoutEffect(() => {
+    if (
+      presentationDisplayId === undefined ||
+      presentationCapturedAt === undefined ||
+      presentationId === undefined
+    ) {
+      return
+    }
+    return scheduleCapturePresented(
+      { displayId: presentationDisplayId, capturedAt: presentationCapturedAt, presentationId },
+      (payload) => window.snip.notifyCapturePresented(payload)
+    )
+  }, [presentationDisplayId, presentationCapturedAt, presentationId])
 
   if (!init) {
     return <div className="h-screen w-screen" />
@@ -141,6 +163,7 @@ function CaptureSession({
   /** 空闲 Canvas 尚未构建时，导出动作可用它立即触发。 */
   const prepareBaseCanvasRef = useRef<(() => void) | null>(null)
   const stitchRef = useRef<StitchEngine>(new StitchEngine())
+  const scrollStartGateRef = useRef<ScrollStartGate>(new ScrollStartGate())
   const scrollGenerationRef = useRef(0)
   const capturePromiseRef = useRef<Promise<void> | null>(null)
   const exportingRef = useRef(false)
@@ -215,6 +238,7 @@ function CaptureSession({
 
   // 功能 C：任何手动交互（mousedown）后永久关闭自动跟随
   const handleInteractionStart = useCallback((): void => {
+    autoFollowRef.current = false
     setAutoFollow(false)
   }, [])
 
@@ -223,15 +247,12 @@ function CaptureSession({
     if (!init.frame.dataURL) return
     let cancelled = false
     let prepared = false
-    let idleId: number | null = null
     const img = new Image()
     img.decoding = 'async'
     img.onload = (): void => {
       const prepare = (): void => {
         if (cancelled || prepared) return
         prepared = true
-        if (idleId !== null) window.cancelIdleCallback(idleId)
-        idleId = null
         const canvas = document.createElement('canvas')
         canvas.width = img.naturalWidth
         canvas.height = img.naturalHeight
@@ -241,18 +262,14 @@ function CaptureSession({
         setBaseReady(true)
       }
       prepareBaseCanvasRef.current = prepare
-      if (pendingActionRef.current) {
-        prepare()
-      } else {
-        // 先完成底图和选区首帧，再在渲染器空闲时分配大 Canvas。
-        idleId = window.requestIdleCallback(prepare, { timeout: 180 })
-      }
+      // 定位阶段只显示冻结图，不分配 Retina 全屏 Canvas。用户确认进入标注或
+      // 触发复制/贴图/翻译时才创建，避免 F1→Esc 循环产生大对象和 GC 抖动。
+      if (pendingActionRef.current || phaseRef.current === 'annotate') prepare()
     }
     img.src = init.frame.dataURL
     return () => {
       cancelled = true
       img.onload = null
-      if (idleId !== null) window.cancelIdleCallback(idleId)
       prepareBaseCanvasRef.current = null
       baseCanvasRef.current = null
     }
@@ -344,6 +361,7 @@ function CaptureSession({
     // 丢弃解码窗口期内暂存的出口动作，避免 Esc 后底图就绪时又被补跑
     pendingActionRef.current = null
     setPendingAction(false)
+    scrollStartGateRef.current.clear()
     scrollGenerationRef.current++
     exportingRef.current = false
     closeTranslate()
@@ -462,12 +480,21 @@ function CaptureSession({
 
   const beginScrollCapture = useCallback(
     (region: Rect): void => {
+      const readyRegion = scrollStartGateRef.current.request(region, init.frame.dataURL)
+      if (!readyRegion) {
+        // F1 的占位 init 允许 dataURL 为空；先锁定选区，等同一会话的真实帧回填。
+        autoFollowRef.current = false
+        setAutoFollow(false)
+        setConfirmed(true)
+        return
+      }
+
       const generation = ++scrollGenerationRef.current
       stitchRef.current.reset()
       capturePromiseRef.current = null
       exportingRef.current = false
       annotations.reset()
-      setSelection(region)
+      setSelection(readyRegion)
       setConfirmed(true)
       setAutoFollow(false)
       setActiveTool(null)
@@ -484,7 +511,7 @@ function CaptureSession({
 
       const initial = (async (): Promise<void> => {
         try {
-          await appendScrollFrame(init.frame.dataURL, physicalRegionFor(region), generation)
+          await appendScrollFrame(init.frame.dataURL, physicalRegionFor(readyRegion), generation)
         } catch (error) {
           if (scrollGenerationRef.current === generation) {
             console.error('[scroll] 首帧裁剪失败：', error)
@@ -501,6 +528,12 @@ function CaptureSession({
     },
     [annotations, appendScrollFrame, closeTranslate, init.frame.dataURL, physicalRegionFor]
   )
+
+  // 占位帧期间已确认的滚动选区，在真实冻结帧回填后自动且仅启动一次。
+  useEffect(() => {
+    const pendingRegion = scrollStartGateRef.current.take(init.frame.dataURL)
+    if (pendingRegion) beginScrollCapture(pendingRegion)
+  }, [init.frame.dataURL, beginScrollCapture])
 
   const captureScrollFrame = useCallback(
     (force = false): Promise<void> => {
@@ -521,6 +554,7 @@ function CaptureSession({
         try {
           const frame = await window.snip.grabFrame(
             init.frame.displayId,
+            init.frame.capturedAt,
             scrollLayout.hideOverlayForCapture
           )
           await appendScrollFrame(frame.dataURL, regionPhysical, generation)
@@ -538,7 +572,13 @@ function CaptureSession({
         if (capturePromiseRef.current === capture) capturePromiseRef.current = null
       })
       return capture
-    }, [appendScrollFrame, init.frame.displayId, regionPhysical, scrollLayout.hideOverlayForCapture])
+    }, [
+      appendScrollFrame,
+      init.frame.capturedAt,
+      init.frame.displayId,
+      regionPhysical,
+      scrollLayout.hideOverlayForCapture
+    ])
 
   useEffect(() => {
     if (phase !== 'scroll') return
@@ -550,6 +590,7 @@ function CaptureSession({
 
   useEffect(() => {
     return () => {
+      scrollStartGateRef.current.clear()
       scrollGenerationRef.current++
       exportingRef.current = false
       window.snip.setIgnoreMouseEvents(false)
@@ -634,7 +675,11 @@ function CaptureSession({
     (region: Rect): void => {
       setConfirmed(true)
       if (init.mode === 'scroll') beginScrollCapture(region)
-      else setPhase('annotate')
+      else {
+        phaseRef.current = 'annotate'
+        setPhase('annotate')
+        prepareBaseCanvasRef.current?.()
+      }
     },
     [init.mode, beginScrollCapture]
   )
@@ -667,6 +712,16 @@ function CaptureSession({
     else void doSaveRef.current()
   }, [])
 
+  /** F3 快捷贴图：锁定按键瞬间的自动定位框，首帧未就绪时沿用出口排队机制。 */
+  const pinCurrentSelection = useCallback((): void => {
+    if (!selection) return
+    autoFollowRef.current = false
+    setAutoFollow(false)
+    setConfirmed(true)
+    if (phaseRef.current === 'scroll') void scrollPinRef.current()
+    else requestExport('pin')
+  }, [selection, requestExport])
+
   useEffect(() => {
     if (!baseReady) return
     const action = pendingActionRef.current
@@ -685,7 +740,10 @@ function CaptureSession({
         return
       }
       if (!confirmed) {
-        if (event.key === 'Enter' && selection) {
+        if (event.key === 'F3' && selection) {
+          event.preventDefault()
+          pinCurrentSelection()
+        } else if (event.key === 'Enter' && selection) {
           event.preventDefault()
           handleConfirmedRef.current(selection)
         }
@@ -719,15 +777,14 @@ function CaptureSession({
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [confirmed, selection, doCancel, annotations, requestExport])
+  }, [confirmed, selection, doCancel, annotations, pinCurrentSelection, requestExport])
 
   useEffect(() => {
     return window.snip.onCaptureHotkey((payload) => {
-      if (payload.action !== 'pin' || !confirmed || !selection) return
-      if (phaseRef.current === 'scroll') void scrollPinRef.current()
-      else requestExport('pin')
+      if (payload.action !== 'pin' || !selection) return
+      pinCurrentSelection()
     })
-  }, [confirmed, selection, requestExport])
+  }, [selection, pinCurrentSelection])
 
   // ---------- 布局计算 ----------
 

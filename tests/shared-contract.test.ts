@@ -52,11 +52,9 @@ describe('IPC 通道常量', () => {
   })
 
   it('通道数量与设计一致（新增/删除通道需同步更新契约）', () => {
-    // 26 → 29：新增翻译域 3 个通道——
-    //  PinTranslate('pin:translate') 右键菜单触发渲染层打开译文面板、
-    //  AppOpenSettings('app:open-settings') 引导用户去设置填百度密钥、
-    //  TranslateImage('translate:image') 主进程 OCR + 翻译。
-    expect(entries.length).toBe(30)
+    // CapturePresented('capture:presented') 是定位层 React commit + 双 rAF
+    // 呈现回执；主进程只在收到它后启动系统抓屏。
+    expect(entries.length).toBe(31)
   })
 })
 

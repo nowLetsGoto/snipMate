@@ -30,6 +30,8 @@ export const IPC = {
   CaptureReset: 'capture:reset',
   /** M→R send：遮罩窗初始化数据（全屏帧 + 显示器信息） */
   CaptureInitData: 'capture:init-data',
+  /** R→M send：当前会话的定位层已在 React 提交后完成两个合成帧 */
+  CapturePresented: 'capture:presented',
   /**
    * M→R send（广播）：遮罩窗打开期间主进程按 CURSOR_POLL_MS 轮询到的全局光标位置。
    * 用于跨多屏实时跟随：渲染层据此重算选区（光标不在本屏则清空选区）。
@@ -101,12 +103,24 @@ export interface CaptureStartPayload {
 
 export interface CaptureFramePayload {
   displayId: number
+  /** 发起请求的截图会话 token，防止旧滚动请求影响新 F1。 */
+  capturedAt: number
   /** 预览/工具条压入选区时临时隐藏遮罩，避免 UI 被截入长图。 */
   hideOverlay?: boolean
 }
 
 export interface CaptureHotkeyPayload {
   action: 'pin'
+}
+
+/**
+ * 定位层呈现回执。capturedAt 在 placeholder 与后续真实帧之间保持不变，
+ * 因此二者共同组成跨 IPC 的会话 token，旧会话回执不会解锁新会话抓屏。
+ */
+export interface CapturePresentedPayload {
+  displayId: number
+  capturedAt: number
+  presentationId: number
 }
 
 /**
@@ -182,9 +196,11 @@ export interface SnipAPI {
   // 截图
   startCapture(mode: CaptureMode): Promise<void>
   /** 滚动截图自动抓帧；仅 UI 与选区重叠时需要隐藏遮罩。 */
-  grabFrame(displayId: number, hideOverlay?: boolean): Promise<CaptureFrame>
+  grabFrame(displayId: number, capturedAt: number, hideOverlay?: boolean): Promise<CaptureFrame>
   cancelCapture(): void
   onCaptureInit(cb: (d: CaptureInitData) => void): () => void
+  /** React 已提交当前 init-data，且随后已跨过两个 requestAnimationFrame。 */
+  notifyCapturePresented(payload: CapturePresentedPayload): void
   onCaptureReset(cb: () => void): () => void
   onCaptureHotkey(cb: (p: CaptureHotkeyPayload) => void): () => void
   /** 跨屏实时跟随：主进程轮询广播的全局光标位置 */

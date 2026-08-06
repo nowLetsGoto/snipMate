@@ -87,9 +87,15 @@ class Emitter {
 class FakeWebContents extends Emitter {
   /** 记录 send 过的 IPC，便于断言 */
   readonly sent: { channel: string; payload: unknown }[] = []
+  readonly executedScripts: string[] = []
 
   send(channel: string, payload: unknown): void {
     this.sent.push({ channel, payload })
+  }
+
+  executeJavaScript(script: string): Promise<unknown> {
+    this.executedScripts.push(script)
+    return Promise.resolve(true)
   }
 }
 
@@ -99,6 +105,10 @@ export class BrowserWindow extends Emitter {
   static instances: BrowserWindow[] = []
   /** 当前聚焦窗（测试可控：setFocusedWindow 设置，默认无聚焦） */
   private static focused: BrowserWindow | null = null
+
+  static fromWebContents(contents: unknown): BrowserWindow | null {
+    return BrowserWindow.instances.find((win) => win.webContents === contents) ?? null
+  }
 
   /**
    * 测试辅助：指定当前聚焦窗，传 null 表示无聚焦窗。
@@ -122,6 +132,7 @@ export class BrowserWindow extends Emitter {
   private destroyed = false
   opacity = 1
   visible = false
+  focusable = true
   /**
    * 鼠标穿透状态（setIgnoreMouseEvents 的最后一次入参）。
    * 透明遮罩窗一旦为 true 就会吞掉全部鼠标事件（框选彻底失效），
@@ -164,6 +175,10 @@ export class BrowserWindow extends Emitter {
 
   setAlwaysOnTop(): void {}
   setAspectRatio(): void {}
+  setFocusable(focusable: boolean): void {
+    this.focusable = focusable
+    this.calls.push(`focusable:${String(focusable)}`)
+  }
   setBounds(b?: { x?: number; y?: number; width?: number; height?: number }): void {
     if (!b) return
     this.bounds = {
@@ -176,6 +191,9 @@ export class BrowserWindow extends Emitter {
   }
   getBounds(): { x: number; y: number; width: number; height: number } {
     return { ...this.bounds }
+  }
+  getNativeWindowHandle(): Buffer {
+    return Buffer.alloc(8)
   }
   setVisibleOnAllWorkspaces(): void {}
   setIgnoreMouseEvents(ignore: boolean): void {

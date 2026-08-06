@@ -22,7 +22,6 @@ import { windowDetector } from './window-detector'
 
 /** 首屏显示后再启动非关键工作，避免与全分辨率 PNG 编码争抢 CPU。 */
 const CAPTURE_WINDOW_REFRESH_DELAY_MS = 120
-const CAPTURE_OTHER_DISPLAY_PREFETCH_DELAY_MS = 500
 
 // ---------- 单实例锁（Electron 官方模式：未获锁即退出，不做任何初始化） ----------
 
@@ -47,18 +46,20 @@ function bootstrap(): void {
 
   /** 本次会话各显示器的冻结帧 + 窗口探测结果（跨屏切换时秒取，无需重截） */
   const captureCache = new Map<number, { frame: CaptureFrame; windows: Rect[] }>()
-  /** 会话序号：递增即作废进行中的后台预取，避免上一次会话的结果污染下一次 */
+  /** 会话序号：递增即作废进行中的异步抓帧，避免旧结果污染新会话。 */
   let captureSeq = 0
   /** 光标轮询定时器（仅 region 模式启用，见 startCursorPoll 注释） */
   let cursorPollTimer: ReturnType<typeof setInterval> | null = null
   /** 当前激活（可见）的遮罩窗所在显示器 id */
   let activeDisplayId = -1
-  /** 截帧完成前遮罩窗尚不可见，用独立门禁阻止重复快捷键并发启动。 */
+  /** 当前会话正在启动，用独立门禁阻止重复快捷键并发。 */
   let captureStarting = false
   /** 首屏后的窗口缓存刷新；Esc/新 F1 可在它启动前取消。 */
   let windowRefreshTimer: ReturnType<typeof setTimeout> | null = null
-  /** 副屏截帧预取；延后执行，不与首屏捕获争抢。 */
-  let displayPrefetchTimer: ReturnType<typeof setTimeout> | null = null
+  /** 当前 F1 会话的取消信号；Esc 立即作废等待中的抓帧和编码。 */
+  let captureAbortController: AbortController | null = null
+  /** displayId -> 会话序号，防止旧 finally 误删新 F1 的冻结标记。 */
+  const captureFreezePending = new Map<number, number>()
 
   function sameRects(a: Rect[], b: Rect[]): boolean {
     return (
@@ -153,12 +154,12 @@ function bootstrap(): void {
 
   /**
    * 光标轮询：遮罩窗打开期间以 CURSOR_POLL_MS 为周期读取全局光标。
-   *  - 跨屏：hide 全部遮罩 + show 目标屏遮罩 + 重发 init-data（带实时光标）；
+   *  - 跨屏：透明停放原窗、激活目标常驻窗并重发 init-data；
    *  - 屏内 + 跨屏：一律广播 capture:cursor，渲染层据此实时重算选区。
    * 之所以由主进程驱动而非渲染层 mousemove：鼠标移出本屏后本屏窗口收不到 mousemove，
    * 多屏场景必然失跟；主进程轮询是唯一可靠且跨屏一致的数据源。
    */
-  function startCursorPoll(): void {
+  function startCursorPoll(seq: number, mode: CaptureMode, signal: AbortSignal): void {
     stopCursorPoll()
     // startCapture 已记录真正显示出来的屏幕。等待截帧期间即使光标跨屏，也不能在这里
     // 直接覆盖，否则首轮 poll 会误以为目标屏已激活，从而永远不执行 switchActiveDisplay。
@@ -170,9 +171,18 @@ function bootstrap(): void {
       const display = screen.getDisplayNearestPoint(point)
       if (display.id !== activeDisplayId) {
         const ctx = buildCtxForDisplay(display.id, point)
-        // 目标屏尚未预取完成 → 保持当前激活窗，下一轮（16ms 后）再试，避免黑屏闪烁
         if (ctx && windowManager.switchActiveDisplay(display.id, ctx)) {
           activeDisplayId = display.id
+          const cached = captureCache.get(display.id)
+          if (cached && !cached.frame.dataURL && !captureFreezePending.has(display.id)) {
+            // IPC 回执最早也要等下一个渲染帧，因此在同一主进程调用栈
+            // 中登记等待器不会错过回执。
+            const presentation = windowManager.waitForCapturePresentation(
+              display.id,
+              cached.frame.capturedAt
+            )
+            void freezeDisplayOnDemand(display, seq, mode, signal, presentation)
+          }
         }
       }
       const payload: CaptureCursorPayload = { point, displayId: display.id }
@@ -192,10 +202,6 @@ function bootstrap(): void {
       clearTimeout(windowRefreshTimer)
       windowRefreshTimer = null
     }
-    if (displayPrefetchTimer) {
-      clearTimeout(displayPrefetchTimer)
-      displayPrefetchTimer = null
-    }
   }
 
   /**
@@ -206,8 +212,11 @@ function bootstrap(): void {
     stopCursorPoll()
     clearDeferredCaptureWork()
     windowDetector.cancelRefresh()
+    captureAbortController?.abort()
+    captureAbortController = null
     captureSeq += 1
     captureStarting = false
+    captureFreezePending.clear()
     captureCache.clear()
     activeDisplayId = -1
     windowManager.endCaptureSession()
@@ -215,40 +224,18 @@ function bootstrap(): void {
 
   windowManager.setCaptureCancelHandler(endCapture)
 
-  /**
-   * 后台预取其余显示器的帧与窗口矩形，并把对应遮罩窗预置为「已加载底图但隐藏」。
-   * 与光标屏的热路径解耦：F1 不等它，跨屏时才用得上。
-   */
-  async function prefetchOtherDisplays(
-    seq: number,
+  /** 其他屏只登记轻量占位帧；光标真正进入时才抓取像素。 */
+  function seedOtherDisplayPlaceholders(
     mode: CaptureMode,
-    activeId: number
-  ): Promise<void> {
+    activeId: number,
+    capturedAt: number
+  ): void {
     for (const display of screen.getAllDisplays()) {
-      if (seq !== captureSeq) return // 会话已结束/被新会话取代
       if (display.id === activeId || captureCache.has(display.id)) continue
-      try {
-        // 只做必需的屏幕捕获；窗口数据直接使用全局缓存，
-        // 避免副屏预取再启一份 osascript/PowerShell 与截帧竞争。
-        const frame = await captureService.grabDisplay(display.id)
-        if (seq !== captureSeq) return
-        const windows = windowDetector.getCachedWindows(display) ?? []
-        captureCache.set(display.id, { frame, windows })
-        // cursor=null → 该窗保持隐藏且无选区，等光标真正移入时再激活
-        windowManager.createCaptureWindows(mode, [frame], [{ windows, cursor: null }])
-      } catch (err) {
-        console.warn(`[capture] 显示器 ${display.id} 预取失败：`, err)
-      }
+      const windows = windowDetector.getCachedWindows(display) ?? []
+      const frame = windowManager.seedCapturePlaceholder(mode, display, capturedAt)
+      captureCache.set(display.id, { frame, windows })
     }
-  }
-
-  function scheduleOtherDisplayPrefetch(seq: number, mode: CaptureMode, activeId: number): void {
-    if (screen.getAllDisplays().length <= 1) return
-    displayPrefetchTimer = setTimeout(() => {
-      displayPrefetchTimer = null
-      if (seq !== captureSeq) return
-      void prefetchOtherDisplays(seq, mode, activeId)
-    }, CAPTURE_OTHER_DISPLAY_PREFETCH_DELAY_MS)
   }
 
   /**
@@ -279,6 +266,9 @@ function bootstrap(): void {
           if (sameRects(cached.windows, latest)) continue
           captureCache.set(item.id, { frame: cached.frame, windows: latest })
 
+          // 未进入过的副屏只保留主进程缓存，不提前唤醒其渲染会话。
+          if (!cached.frame.dataURL && activeDisplayId !== item.id) continue
+
           const cursor =
             mode === 'scroll'
               ? item.id === display.id
@@ -294,23 +284,119 @@ function bootstrap(): void {
   }
 
   /**
-   * 截图编排：权限门禁 → 同步快取光标+显示器 → 截帧完成即激活遮罩窗。
-   * 窗口探测使用启动预热缓存，并在后台刷新；外部脚本的 800ms 超时不再位于 F1 热路径。
-   * 若刷新结果晚于首帧，在用户仍处于自动跟随状态时由同一 frame 的 init-data 平滑校准。
+   * 定位层保持可见时抓取它下方的真实屏幕。新版 macOS helper 走无闪烁路径；
+   * helper 不可用或异常时才短暂透明化遮罩，优先保证最终截图内容正确。
+   */
+  async function grabBehindVisibleCapture(
+    displayId: number,
+    seq: number,
+    signal: AbortSignal
+  ): Promise<CaptureFrame | null> {
+    if (seq !== captureSeq || signal.aborted) return null
+
+    const nativeHandle = windowManager.getCaptureWindowNativeHandle(displayId)
+    if (nativeHandle) {
+      const cleanCapture = await captureService.grabDisplayBelowWindow(
+        displayId,
+        nativeHandle,
+        signal
+      )
+      // 旧会话在 await 期间可能已被 Esc 作废；不得继续改变新会话窗口透明度。
+      if (seq !== captureSeq || signal.aborted) return null
+      if (cleanCapture.status === 'captured') return cleanCapture.frame
+      // 排队期间被更新的跨屏/F1 请求替代，不是原生能力失败；
+      // 直接丢弃才能避免误走透明窗 + desktopCapturer 的昂贵兜底。
+      if (cleanCapture.status === 'cancelled') return null
+    }
+
+    if (seq !== captureSeq || signal.aborted) return null
+    windowManager.setCaptureWindowsOpacity(0)
+    try {
+      await new Promise<void>((resolve) => setTimeout(resolve, 32))
+      if (seq !== captureSeq || signal.aborted) return null
+      const fallback = await captureService.grabDisplayForSession(displayId, signal)
+      if (seq !== captureSeq || signal.aborted) return null
+      return fallback.status === 'captured' ? fallback.frame : null
+    } finally {
+      // Esc 后可能已有新一轮 F1，旧请求不能改动新会话的透明度。
+      if (seq === captureSeq) windowManager.setCaptureWindowsOpacity(1)
+    }
+  }
+
+  /** 光标首次进入占位屏后，在定位层呈现完成后按需补真实冻结帧。 */
+  async function freezeDisplayOnDemand(
+    display: Electron.Display,
+    seq: number,
+    mode: CaptureMode,
+    signal: AbortSignal,
+    presentation: Promise<boolean>
+  ): Promise<void> {
+    if (captureFreezePending.has(display.id)) return
+    captureFreezePending.set(display.id, seq)
+    try {
+      const presented = await presentation
+      if (seq !== captureSeq || signal.aborted || activeDisplayId !== display.id) return
+      if (process.env['SNIPMATE_CAPTURE_PERF'] === '1') {
+        console.info(
+          `[capture:perf] on-demand-presentation display=${display.id} ` +
+            `ack=${presented ? 'renderer' : 'cancelled'}`
+        )
+      }
+      // 窗口已被 Esc 结束或跨屏停放，不得把“未呈现”当成超时降级
+      // 继续占用 WindowServer。再次激活该屏时会生成新 presentationId。
+      if (!presented) return
+      const fresh = await grabBehindVisibleCapture(display.id, seq, signal)
+      if (!fresh || seq !== captureSeq || signal.aborted) return
+      const cached = captureCache.get(display.id)
+      if (!cached) return
+      const frame = { ...fresh, capturedAt: cached.frame.capturedAt }
+      captureCache.set(display.id, { frame, windows: cached.windows })
+
+      const point = screen.getCursorScreenPoint()
+      const cursorDisplay = screen.getDisplayNearestPoint(point)
+      const cursor =
+        activeDisplayId === display.id && cursorDisplay.id === display.id
+          ? { x: point.x - display.bounds.x, y: point.y - display.bounds.y }
+          : null
+      windowManager.refreshCaptureFrame(mode, frame, { windows: cached.windows, cursor })
+    } catch (error) {
+      if (seq === captureSeq && !signal.aborted) {
+        console.warn(`[capture] 显示器 ${display.id} 按需冻结失败：`, error)
+      }
+    } finally {
+      if (captureFreezePending.get(display.id) === seq) {
+        captureFreezePending.delete(display.id)
+      }
+    }
+  }
+
+  /**
+   * 截图编排：权限门禁 → 同步快取光标/窗口 → 立即显示透明定位层 → 异步补真实冻结帧。
+   * 定位层不再等待整屏捕获、PNG 编码和 Base64，因此 F1 的可见反馈只包含同步系统调用
+   * 与常驻 BrowserWindow 的状态切换；外部窗口枚举和其他屏像素捕获不进入热路径。
    *
    * scroll 模式降级：不做跨屏跟随（选区确认后鼠标要去滚动下层页面，
-   * 此时切窗会打断滚动），因此既不预取其他屏也不启动光标轮询，行为与改造前一致。
+   * 此时切窗会打断滚动），因此不启动跨屏轮询，行为与改造前一致。
    */
   async function startCapture(mode: CaptureMode): Promise<void> {
     // 窗池化后注册表里恒有隐藏遮罩窗，防重入必须只看「可见」窗
-    if (captureStarting || windowManager.hasVisibleCaptureWindows()) return
+    if (
+      windowManager.isQuitting ||
+      captureService.isShuttingDown() ||
+      captureStarting ||
+      windowManager.hasVisibleCaptureWindows()
+    ) {
+      return
+    }
     captureStarting = true
     clearDeferredCaptureWork()
     let seq: number | null = null
     const captureStartedAt = performance.now()
+    let locatedAt: number | null = null
 
     try {
       if (!(await ensureScreenPermission())) return
+      if (windowManager.isQuitting || captureService.isShuttingDown()) return
 
       // 同步快取 F1 瞬间的光标和显示器；定位语义不受后续异步操作期间移动影响。
       const cursorScreen = screen.getCursorScreenPoint()
@@ -322,28 +408,104 @@ function bootstrap(): void {
 
       captureSeq += 1
       seq = captureSeq
+      captureAbortController?.abort()
+      const controller = new AbortController()
+      captureAbortController = controller
       captureCache.clear()
-      windowManager.armCaptureWindow(display.id)
+      const windows = windowDetector.getCachedWindows(display) ?? []
+      const sessionCapturedAt = Date.now()
+      const instantLocate = captureService.supportsCaptureBelowWindow()
 
-      // F1 热路径只启动当前屏幕的实时截帧。外部窗口枚举和副屏预取
-      // 均在首屏 show 后延迟调度，避免冷启动子进程/PNG 编码并发造成耗时抖动。
-      const frame = await captureService.grabDisplay(display.id)
+      let frame: CaptureFrame
+      if (instantLocate) {
+        const placeholder = windowManager.showCapturePlaceholder(
+          mode,
+          display,
+          { windows, cursor: cursorRel },
+          sessionCapturedAt
+        )
+        captureCache.set(display.id, { frame: placeholder, windows })
+        if (!windowManager.isCaptureWindowReady(display.id)) {
+          // 显示器热插拔后用户可能在新 renderer 加载期间立即按 F1。
+          // 只有这条罕见冷路径等待 ready；否则会得到 false waiter，
+          // 窗口稍后虽显示但永远无人补入真实帧。
+          await windowManager.waitForCaptureWindowReady(display.id)
+          if (seq !== captureSeq || controller.signal.aborted) return
+        }
+        // WindowManager 在发送 init-data 前已创建本次激活的 promise，
+        // show 返回后再取也不会错过极快的 renderer ACK。
+        const presentation = windowManager.waitForCapturePresentation(
+          display.id,
+          sessionCapturedAt
+        )
+        if (mode !== 'scroll') {
+          seedOtherDisplayPlaceholders(mode, display.id, sessionCapturedAt)
+        }
+        activeDisplayId = display.id
+        locatedAt = performance.now()
+        if (mode !== 'scroll') startCursorPoll(seq, mode, controller.signal)
+
+        captureFreezePending.set(display.id, seq)
+        const presentationStartedAt = performance.now()
+        try {
+          const presented = await presentation
+          if (seq !== captureSeq || controller.signal.aborted) return
+          if (process.env['SNIPMATE_CAPTURE_PERF'] === '1') {
+            console.info(
+              `[capture:perf] presentation display=${display.id} ` +
+                `ack=${presented ? 'renderer' : 'cancelled'} ` +
+                `wait=${(performance.now() - presentationStartedAt).toFixed(1)}ms`
+            )
+          }
+          if (!presented) return
+          const fresh = await grabBehindVisibleCapture(display.id, seq, controller.signal)
+          if (!fresh || seq !== captureSeq) return
+          frame = { ...fresh, capturedAt: sessionCapturedAt }
+        } finally {
+          if (captureFreezePending.get(display.id) === seq) {
+            captureFreezePending.delete(display.id)
+          }
+        }
+      } else {
+        // 旧 helper / 非 macOS 平台保留原来的正确性优先路径。
+        windowManager.armCaptureWindow(display.id)
+        const fallback = await captureService.grabDisplayForSession(
+          display.id,
+          controller.signal
+        )
+        if (fallback.status === 'cancelled') return
+        if (fallback.status !== 'captured') throw new Error('无法捕获当前显示器')
+        frame = fallback.frame
+      }
       if (seq !== captureSeq) return // 期间已被取消
 
-      const windows = windowDetector.getCachedWindows(display) ?? []
       captureCache.set(display.id, { frame, windows })
-      activeDisplayId = display.id
-      windowManager.createCaptureWindows(mode, [frame], [{ windows, cursor: cursorRel }])
+      if (instantLocate) {
+        const point = screen.getCursorScreenPoint()
+        const currentDisplay = screen.getDisplayNearestPoint(point)
+        const cursor =
+          currentDisplay.id === display.id
+            ? { x: point.x - display.bounds.x, y: point.y - display.bounds.y }
+            : null
+        windowManager.refreshCaptureFrame(mode, frame, { windows, cursor })
+      } else {
+        activeDisplayId = display.id
+        windowManager.createCaptureWindows(mode, [frame], [{ windows, cursor: cursorRel }])
+        if (mode !== 'scroll') {
+          seedOtherDisplayPlaceholders(mode, display.id, sessionCapturedAt)
+        }
+        locatedAt = performance.now()
+      }
       if (process.env['SNIPMATE_CAPTURE_PERF'] === '1') {
         console.info(
-          `[capture:perf] F1 display=${display.id} show=${(performance.now() - captureStartedAt).toFixed(1)}ms ` +
+          `[capture:perf] F1 display=${display.id} locate=${((locatedAt ?? performance.now()) - captureStartedAt).toFixed(1)}ms ` +
+            `frame=${(performance.now() - captureStartedAt).toFixed(1)}ms ` +
             `cachedWindows=${windows.length}`
         )
       }
 
       if (mode !== 'scroll') {
-        startCursorPoll()
-        scheduleOtherDisplayPrefetch(seq, mode, display.id)
+        if (!instantLocate) startCursorPoll(seq, mode, controller.signal)
       }
       scheduleWindowContextRefresh(seq, mode, display, cursorRel)
     } catch (err) {
@@ -362,10 +524,19 @@ function bootstrap(): void {
 
   /** 取色编排：光标所在显示器截帧 → 开取色窗 */
   async function openPicker(): Promise<void> {
+    if (windowManager.isQuitting || captureService.isShuttingDown()) return
     if (!(await ensureScreenPermission())) return
+    if (windowManager.isQuitting || captureService.isShuttingDown()) return
     const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint())
-    const frame = await captureService.grabDisplay(display.id)
-    windowManager.createPickerWindow(frame)
+    const capture = await captureService.grabDisplayForSession(display.id)
+    if (
+      capture.status !== 'captured' ||
+      windowManager.isQuitting ||
+      captureService.isShuttingDown()
+    ) {
+      return
+    }
+    windowManager.createPickerWindow(capture.frame)
   }
 
   /** 从剪贴板贴图（全局 F3 / 托盘"贴图"） */
@@ -414,10 +585,24 @@ function bootstrap(): void {
   async function runCaptureBenchmark(): Promise<void> {
     const rounds = 6
     const samples: number[] = []
-    await new Promise((resolve) => setTimeout(resolve, 1000))
+    const holdMs = Number(process.env['SNIPMATE_CAPTURE_BENCHMARK_HOLD_MS'] ?? 100)
+    const gapMs = Number(process.env['SNIPMATE_CAPTURE_BENCHMARK_GAP_MS'] ?? 120)
+    const cancelAfterMs = Number(process.env['SNIPMATE_CAPTURE_BENCHMARK_CANCEL_MS'] ?? 0)
+    const pendingCaptures: Promise<void>[] = []
     for (let i = 0; i < rounds; i += 1) {
       const startedAt = performance.now()
-      await startCapture('region')
+      const capture = startCapture('region')
+      if (cancelAfterMs <= 0) {
+        await capture
+      } else {
+        // 压力模式：只等定位窗真正 visible，不等后台冻结帧，制造旧/新会话重叠。
+        while (
+          !windowManager.hasVisibleCaptureWindows() &&
+          performance.now() - startedAt < 250
+        ) {
+          await new Promise<void>((resolve) => setImmediate(resolve))
+        }
+      }
       const elapsed = performance.now() - startedAt
       if (!windowManager.hasVisibleCaptureWindows()) {
         console.error('[capture:benchmark] aborted: capture window was not shown')
@@ -425,13 +610,17 @@ function bootstrap(): void {
         return
       }
       samples.push(elapsed)
-      await new Promise((resolve) => setTimeout(resolve, 100))
+      const waitBeforeCancel = cancelAfterMs > 0 ? cancelAfterMs : holdMs
+      await new Promise((resolve) => setTimeout(resolve, waitBeforeCancel))
       endCapture()
-      await new Promise((resolve) => setTimeout(resolve, 120))
+      pendingCaptures.push(capture)
+      await new Promise((resolve) => setTimeout(resolve, gapMs))
     }
+    await Promise.all(pendingCaptures)
     const avg = samples.reduce((sum, value) => sum + value, 0) / samples.length
     console.info(
-      `[capture:benchmark] samples=${samples.map((value) => value.toFixed(1)).join(',')}ms ` +
+      `[capture:benchmark] mode=${cancelAfterMs > 0 ? 'rapid-cancel' : 'complete-frame'} ` +
+        `samples=${samples.map((value) => value.toFixed(1)).join(',')}ms ` +
         `avg=${avg.toFixed(1)}ms min=${Math.min(...samples).toFixed(1)}ms ` +
         `max=${Math.max(...samples).toFixed(1)}ms`
     )
@@ -467,7 +656,8 @@ function bootstrap(): void {
 
   // ---------- 生命周期 ----------
 
-  void app.whenReady().then(() => {
+  void app.whenReady().then(async () => {
+    const readyStartedAt = performance.now()
     // 托盘应用：macOS 隐藏 Dock 图标
     if (process.platform === 'darwin') {
       app.dock?.hide()
@@ -478,8 +668,9 @@ function bootstrap(): void {
     // 只预热窗口枚举与遮罩渲染器。1×1 desktopCapturer 实测会占用数秒，
     // 用户若在它完成前按 F1 反而更慢，因此已移除该有害预热。
     windowDetector.warmUp()
-    windowManager.ensureCapturePool()
+    await windowManager.prepareCapturePool()
 
+    // 托盘出现和 F1 注册即代表工具已真正可用，不能早于截图窗首帧预绘制。
     trayController.init()
     settingsStore.applyLaunchAtLogin()
 
@@ -491,6 +682,11 @@ function bootstrap(): void {
     const result = shortcutManager.registerAll(settingsStore.get())
     if (!result.ok) {
       console.warn('[shortcuts] 部分快捷键注册失败：', result.failed)
+    }
+    if (process.env['SNIPMATE_CAPTURE_PERF'] === '1') {
+      console.info(
+        `[capture:perf] startup-ready total=${(performance.now() - readyStartedAt).toFixed(1)}ms`
+      )
     }
 
     // 首次启动即提示 macOS 权限（不阻塞）
@@ -517,11 +713,48 @@ function bootstrap(): void {
     windowManager.showSettingsWindow()
   })
 
-  app.on('before-quit', () => {
+  /**
+   * Electron 的 app.quit() 不会等待 N-API async work。快速 Esc 后如果直接
+   * 进入 V8 teardown，原生 complete callback 仍可能在回调队列中访问已销毁的
+   * napi_env，表现为退出阶段 SIGSEGV。先取消逻辑会话，再等捕获 lane 和同屏
+   * 在途 Promise 都真正归零，最后重入 app.quit() 放行退出。
+   */
+  let quitBarrierStarted = false
+  let quitBarrierPassed = false
+  let quitCleanupDone = false
+
+  app.on('before-quit', (event) => {
+    if (quitBarrierPassed) return
+    event.preventDefault()
+    if (quitBarrierStarted) return
+    quitBarrierStarted = true
     windowManager.isQuitting = true
+    const captureIdle = captureService.beginShutdown()
+
     if (accessibilityPromptTimer) clearTimeout(accessibilityPromptTimer)
-    shortcutManager.unregisterAll()
-    translationService.dispose()
+    if (!quitCleanupDone) {
+      quitCleanupDone = true
+      try {
+        shortcutManager.unregisterAll()
+      } catch (error) {
+        console.warn('[lifecycle] 注销快捷键失败:', error)
+      }
+      try {
+        translationService.dispose()
+      } catch (error) {
+        console.warn('[lifecycle] 释放翻译服务失败:', error)
+      }
+    }
+    try {
+      endCapture()
+    } catch (error) {
+      console.warn('[lifecycle] 取消截图会话失败:', error)
+    }
+
+    void captureIdle.then(() => {
+      quitBarrierPassed = true
+      app.quit()
+    })
   })
 
   app.on('will-quit', () => {
