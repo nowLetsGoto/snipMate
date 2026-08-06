@@ -5,6 +5,8 @@
 import React from 'react'
 import type { AnnotationStyle, AnnotationTool } from '@shared/types'
 import { ANNOTATION_COLORS, STROKE_WIDTHS, TOKENS } from '@shared/constants'
+import type { TranslationDirection } from '@renderer/translation-direction'
+import { TranslationDirectionButton } from './TranslationDirectionButton'
 
 // ---------- 线性图标（stroke 1.5，圆角端点） ----------
 
@@ -169,6 +171,8 @@ export interface AnnotationToolbarProps {
   /** region 模式出口 */
   onScrollCapture?: () => void
   onTranslate?: () => void
+  translateDirection?: TranslationDirection
+  onTranslateDirectionToggle?: () => void
   onCopy?: () => void
   onPin?: () => void
   onSave?: () => void
@@ -192,6 +196,8 @@ export function AnnotationToolbar(props: AnnotationToolbarProps): React.JSX.Elem
     onUndo,
     onScrollCapture,
     onTranslate,
+    translateDirection = 'en-zh',
+    onTranslateDirectionToggle,
     onCopy,
     onPin,
     onSave,
@@ -288,9 +294,17 @@ export function AnnotationToolbar(props: AnnotationToolbarProps): React.JSX.Elem
           <button type="button" className="tool-btn" title="滚动截图" onClick={onScrollCapture}>
             <Icon name="scroll" />
           </button>
-          <button type="button" className="tool-btn" title="直接翻译" onClick={onTranslate}>
-            <Icon name="translate" />
-          </button>
+          {onTranslateDirectionToggle ? (
+            <TranslationDirectionButton
+              direction={translateDirection}
+              onTranslate={() => onTranslate?.()}
+              onToggle={onTranslateDirectionToggle}
+            />
+          ) : (
+            <button type="button" className="tool-btn" title="直接翻译" onClick={onTranslate}>
+              <Icon name="translate" />
+            </button>
+          )}
           <button type="button" className="tool-btn" title="复制 (Ctrl+C / Enter)" onClick={onCopy}>
             <Icon name="copy" />
           </button>

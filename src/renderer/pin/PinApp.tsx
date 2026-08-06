@@ -14,12 +14,14 @@ import {
 import { AnnotationCanvas } from '@renderer/components/AnnotationCanvas'
 import { AnnotationToolbar } from '@renderer/components/AnnotationToolbar'
 import { TranslatePanel, type TranslatePanelResizeEdge } from '@renderer/components/TranslatePanel'
+import { TranslationDirectionButton } from '@renderer/components/TranslationDirectionButton'
 import { exportComposite, useAnnotations } from '@renderer/components/useAnnotations'
 import {
   shouldZoomPinFromWheel,
   zoomBoundsAroundCenter,
   type ZoomBounds
 } from './zoom-utils'
+import { useTranslationDirection } from '../translation-direction'
 
 type PinMode = 'view' | 'annotate'
 
@@ -51,6 +53,8 @@ function useWindowSize(): { width: number; height: number } {
 }
 
 export function PinApp(): React.JSX.Element {
+  const { direction: translateDirection, toggleDirection: toggleTranslateDirection } =
+    useTranslationDirection()
   const ctx = useMemo(() => window.snip.getWindowContext(), [])
   const [pin, setPin] = useState<PinWindowState | null>(null)
   const [mode, setMode] = useState<PinMode>('view')
@@ -636,16 +640,12 @@ export function PinApp(): React.JSX.Element {
               <path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
             </svg>
           </button>
-          <button
-            type="button"
-            title="翻译"
-            className="flex h-6 w-6 items-center justify-center rounded-ctrl text-white transition-colors hover:bg-white/20"
-            onClick={handleTranslate}
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" stroke="none">
-              <path d="M12.87 15.07l-2.54-2.51.03-.03c1.74-1.94 2.98-4.17 3.71-6.53H17V4h-7V2H8v2H1v2h11.17C11.5 7.92 10.44 9.75 9 11.35c-.93-1.03-1.7-2.16-2.31-3.41l-2.04.57C6.57 10.74 8.14 13.05 10.4 14.87l-5.09 5.02L4 19l5-5 3.11 3.11.76-1.04zM18.5 10h-2L12 22h2l1.12-3h4.75L21 22h2l-4.5-12zm-2.62 7l1.62-4.33L19.12 17h-3.24z" />
-            </svg>
-          </button>
+          <TranslationDirectionButton
+            direction={translateDirection}
+            className="flex h-6 min-w-8 items-center justify-center rounded-ctrl px-0.5 text-white transition-colors hover:bg-white/20"
+            onTranslate={handleTranslate}
+            onToggle={() => void toggleTranslateDirection()}
+          />
           <button
             type="button"
             title="关闭"

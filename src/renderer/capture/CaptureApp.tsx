@@ -30,6 +30,7 @@ import { ScrollStartGate } from './scroll-start-gate'
 import { StitchEngine, cropFrameToRegion } from './stitch'
 import { selectionForPoint } from './selection-utils'
 import { screenRectOf, selectionForCursor } from './cursor-utils'
+import { useTranslationDirection } from '../translation-direction'
 
 type Phase = 'select' | 'annotate' | 'scroll'
 
@@ -124,6 +125,8 @@ function CaptureSession({
   displayId,
   fallbackScaleFactor
 }: CaptureSessionProps): React.JSX.Element {
+  const { direction: translateDirection, toggleDirection: toggleTranslateDirection } =
+    useTranslationDirection()
   const screenRect = useMemo(() => screenRectOf(init.frame.display.bounds), [init])
 
   // 功能 C：初始选区 —— 光标屏用命中窗口的矩形；非光标屏（cursor=null）无选区，
@@ -877,6 +880,8 @@ function CaptureSession({
             onUndo={annotations.undo}
             onScrollCapture={() => beginScrollCapture(selection)}
             onTranslate={() => void translateSelection()}
+            translateDirection={translateDirection}
+            onTranslateDirectionToggle={() => void toggleTranslateDirection()}
             onCopy={() => requestExport('copy')}
             onPin={() => requestExport('pin')}
             onSave={() => requestExport('save')}
