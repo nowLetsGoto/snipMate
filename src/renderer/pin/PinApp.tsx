@@ -12,7 +12,7 @@ import {
   TOKENS
 } from '@shared/constants'
 import { AnnotationCanvas } from '@renderer/components/AnnotationCanvas'
-import { AnnotationToolbar } from '@renderer/components/AnnotationToolbar'
+import { AnnotationToolbar, Icon } from '@renderer/components/AnnotationToolbar'
 import { TranslatePanel, type TranslatePanelResizeEdge } from '@renderer/components/TranslatePanel'
 import { TranslationDirectionButton } from '@renderer/components/TranslationDirectionButton'
 import { exportComposite, useAnnotations } from '@renderer/components/useAnnotations'
@@ -621,17 +621,6 @@ export function PinApp(): React.JSX.Element {
           />
           <button
             type="button"
-            title="复制"
-            className="flex h-6 w-6 items-center justify-center rounded-ctrl text-white transition-colors hover:bg-white/20"
-            onClick={() => void copyComposite()}
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-              <rect x="9" y="9" width="11" height="11" rx="2" />
-              <path d="M7 15H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h7a2 2 0 0 1 2 2v1" />
-            </svg>
-          </button>
-          <button
-            type="button"
             title="标注"
             className="flex h-6 w-6 items-center justify-center rounded-ctrl text-white transition-colors hover:bg-white/20"
             onClick={() => setMode('annotate')}
@@ -655,6 +644,15 @@ export function PinApp(): React.JSX.Element {
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
               <path d="m6 6 12 12M18 6 6 18" />
             </svg>
+          </button>
+          <button
+            type="button"
+            title="复制"
+            className="flex h-6 w-6 items-center justify-center rounded-ctrl text-white transition-colors hover:bg-white/20"
+            style={{ color: TOKENS.pikachuYellow }}
+            onClick={() => void copyComposite()}
+          >
+            <Icon name="check" />
           </button>
         </div>
       )}

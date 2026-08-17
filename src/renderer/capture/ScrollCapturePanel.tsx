@@ -1,6 +1,7 @@
 /** 滚动截图右侧实时预览 + 导出工具条。 */
 import React, { useCallback, useEffect, useRef } from 'react'
 import { Icon } from '@renderer/components/AnnotationToolbar'
+import { TOKENS } from '@shared/constants'
 
 export type ScrollCaptureStatus =
   | 'starting'
@@ -121,15 +122,6 @@ export function ScrollCapturePanel(props: ScrollCapturePanelProps): React.JSX.El
         <button
           type="button"
           className={`tool-btn ${canExport ? '' : 'cursor-not-allowed opacity-40'}`}
-          title="复制滚动截图 (Ctrl+C / Enter)"
-          disabled={!canExport}
-          onClick={onCopy}
-        >
-          <Icon name="copy" />
-        </button>
-        <button
-          type="button"
-          className={`tool-btn ${canExport ? '' : 'cursor-not-allowed opacity-40'}`}
           title="保存滚动截图"
           disabled={!canExport}
           onClick={onSave}
@@ -148,6 +140,16 @@ export function ScrollCapturePanel(props: ScrollCapturePanelProps): React.JSX.El
         <div className="mx-1 h-5 w-px bg-mist" />
         <button type="button" className="tool-btn text-danger" title="取消 (Esc)" onClick={onCancel}>
           <Icon name="close" />
+        </button>
+        <button
+          type="button"
+          className={`tool-btn ${canExport ? '' : 'cursor-not-allowed opacity-40'}`}
+          style={{ color: TOKENS.pikachuYellow }}
+          title="复制滚动截图 (Ctrl+C / Enter)"
+          disabled={!canExport}
+          onClick={onCopy}
+        >
+          <Icon name="check" />
         </button>
       </div>
     </>

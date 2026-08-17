@@ -8,6 +8,7 @@ import type { AppSettings, TranslationSettings, TranslateTargetLang } from './ty
 export const TOKENS = {
   primary: '#5BC8B5',
   accent: '#7AA2F7',
+  pikachuYellow: '#F6CF26',
   danger: '#F28B82',
   ink: '#2D3748',
   inkSecondary: '#718096',

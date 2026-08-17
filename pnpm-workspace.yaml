@@ -1,0 +1,7 @@
+# electron-builder 必须能从顶层 node_modules 收集完整的生产依赖树。
+nodeLinker: hoisted
+
+allowBuilds:
+  electron: true
+  esbuild: true
+  tesseract.js: true

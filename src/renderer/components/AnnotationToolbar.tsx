@@ -21,7 +21,6 @@ export type IconName =
   | 'eraser'
   | 'scroll'
   | 'translate'
-  | 'copy'
   | 'pin'
   | 'save'
   | 'close'
@@ -108,13 +107,6 @@ export function Icon({ name }: { name: IconName }): React.JSX.Element {
         <svg {...common}>
           <path d="M5 5h8M9 3v2c0 4-2 7-5 9M5 9c1.4 2.2 3.2 3.8 5.4 4.9" />
           <path d="m14 13 4-4 4 4M18 9v12" />
-        </svg>
-      )
-    case 'copy':
-      return (
-        <svg {...common}>
-          <rect x="9" y="9" width="11" height="11" rx="2" />
-          <path d="M5 15H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h7a2 2 0 0 1 2 2v1" transform="translate(2 0)" />
         </svg>
       )
     case 'pin':
@@ -282,11 +274,17 @@ export function AnnotationToolbar(props: AnnotationToolbarProps): React.JSX.Elem
 
       {compact ? (
         <>
-          <button type="button" className="tool-btn text-primary" title="完成" onClick={onDone}>
-            <Icon name="check" />
-          </button>
           <button type="button" className="tool-btn text-danger" title="取消" onClick={onCancel}>
             <Icon name="close" />
+          </button>
+          <button
+            type="button"
+            className="tool-btn"
+            style={{ color: TOKENS.pikachuYellow }}
+            title="完成"
+            onClick={onDone}
+          >
+            <Icon name="check" />
           </button>
         </>
       ) : (
@@ -305,9 +303,6 @@ export function AnnotationToolbar(props: AnnotationToolbarProps): React.JSX.Elem
               <Icon name="translate" />
             </button>
           )}
-          <button type="button" className="tool-btn" title="复制 (Ctrl+C / Enter)" onClick={onCopy}>
-            <Icon name="copy" />
-          </button>
           <button type="button" className="tool-btn text-primary" title="贴图 (F3)" onClick={onPin}>
             <Icon name="pin" />
           </button>
@@ -316,6 +311,15 @@ export function AnnotationToolbar(props: AnnotationToolbarProps): React.JSX.Elem
           </button>
           <button type="button" className="tool-btn text-danger" title="取消 (Esc)" onClick={onCancel}>
             <Icon name="close" />
+          </button>
+          <button
+            type="button"
+            className="tool-btn"
+            style={{ color: TOKENS.pikachuYellow }}
+            title="复制并完成 (Ctrl+C / Enter)"
+            onClick={onCopy}
+          >
+            <Icon name="check" />
           </button>
         </>
       )}
