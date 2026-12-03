@@ -6,6 +6,7 @@ resources/tessdata/
 *.log
 .DS_Store
 .workbuddy/
+.workbuddy-ai/
 
 # Build and release folders
 bin-debug/

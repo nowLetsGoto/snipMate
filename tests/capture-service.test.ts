@@ -5,7 +5,11 @@ import { desktopCapturer, screen, SECONDARY_DISPLAY } from './stubs/electron'
 
 const nativeMocks = vi.hoisted(() => ({
   canCaptureMacDisplayBelowWindow: vi.fn(() => true),
+  canCaptureMacRegionBelowWindow: vi.fn(() => true),
   captureMacDisplay: vi.fn(async () => null),
+  captureMacRegionBelowWindow: vi.fn<
+    (displayId: number, nativeWindowHandle: Buffer, rect: { x: number; y: number; width: number; height: number }) => Promise<Buffer | null>
+  >(),
   captureMacDisplayBelowWindow: vi.fn<
     (displayId: number, nativeWindowHandle: Buffer) => Promise<Buffer | null>
   >()
@@ -51,6 +55,8 @@ describe('CaptureService 屏幕捕获调度', () => {
     desktopCapturer.calls.length = 0
     screen.__resetDisplays()
     nativeMocks.captureMacDisplayBelowWindow.mockReset()
+    nativeMocks.captureMacRegionBelowWindow.mockReset()
+    nativeMocks.canCaptureMacRegionBelowWindow.mockReturnValue(true)
   })
 
   it('同显示器并发截帧共享一次系统捕获和 PNG 编码', async () => {
@@ -72,6 +78,63 @@ describe('CaptureService 屏幕捕获调度', () => {
       types: ['screen'],
       thumbnailSize: { width: 3840, height: 2160 }
     })
+  })
+
+  it('Retina 副屏区域按全局 DIP 原点采集，原生 PNG 尺寸匹配才返回 cropped', async () => {
+    const secondaryRetina = { ...SECONDARY_DISPLAY, scaleFactor: 2 }
+    screen.__setDisplays([screen.getPrimaryDisplay(), secondaryRetina])
+    nativeMocks.captureMacRegionBelowWindow.mockResolvedValueOnce(png(410, 306))
+    const service = new CaptureService({ nativeMacCapture: true })
+    const region = { x: 15, y: 20, width: 410, height: 306 }
+    const result = await service.grabRegionBelowWindow(2, Buffer.from('window'), region)
+
+    expect(nativeMocks.captureMacRegionBelowWindow).toHaveBeenCalledWith(
+      2, Buffer.from('window'), {
+        x: secondaryRetina.bounds.x + 15 / secondaryRetina.scaleFactor,
+        y: secondaryRetina.bounds.y + 20 / secondaryRetina.scaleFactor,
+        width: 410 / secondaryRetina.scaleFactor,
+        height: 306 / secondaryRetina.scaleFactor
+      }
+    )
+    expect(result).toMatchObject({ status: 'captured', cropped: true, frame: { displayId: 2 } })
+    expect(nativeMocks.captureMacDisplayBelowWindow).not.toHaveBeenCalled()
+  })
+
+  it('选区 PNG 宽高不符时返回 unavailable 而非错误尺寸图，旧 addon 不入队', async () => {
+    const service = new CaptureService({ nativeMacCapture: true })
+    const region = { x: 10, y: 11, width: 100, height: 80 }
+    nativeMocks.captureMacRegionBelowWindow.mockResolvedValueOnce(png(200, 80))
+    await expect(service.grabRegionBelowWindow(1, Buffer.from('window'), region))
+      .resolves.toEqual({ status: 'unavailable' })
+
+    nativeMocks.canCaptureMacRegionBelowWindow.mockReturnValue(false)
+    await expect(service.grabRegionBelowWindow(1, Buffer.from('old-addon'), region))
+      .resolves.toEqual({ status: 'unavailable' })
+    expect(nativeMocks.captureMacRegionBelowWindow).toHaveBeenCalledOnce()
+  })
+
+  it('选区与旧式全屏请求共享串行通道，取消后不编码旧选区图', async () => {
+    const oldWork = deferred<Buffer | null>()
+    const newWork = deferred<Buffer | null>()
+    nativeMocks.captureMacRegionBelowWindow.mockImplementationOnce(() => oldWork.promise)
+    nativeMocks.captureMacDisplayBelowWindow.mockImplementationOnce(() => newWork.promise)
+    const service = new CaptureService({ nativeMacCapture: true })
+    const controller = new AbortController()
+    const oldPng = png(100, 80)
+    const encode = vi.spyOn(oldPng, 'toString')
+    const region = service.grabRegionBelowWindow(
+      1, Buffer.from('region'), { x: 10, y: 10, width: 100, height: 80 }, controller.signal
+    )
+    controller.abort()
+    await expect(region).resolves.toEqual({ status: 'cancelled' })
+    const full = service.grabDisplayBelowWindow(1, Buffer.from('full'))
+    expect(nativeMocks.captureMacDisplayBelowWindow).not.toHaveBeenCalled()
+
+    oldWork.resolve(oldPng)
+    await vi.waitFor(() => expect(nativeMocks.captureMacDisplayBelowWindow).toHaveBeenCalledOnce())
+    expect(encode).not.toHaveBeenCalledWith('base64')
+    newWork.resolve(png(3840, 2160))
+    await expect(full).resolves.toMatchObject({ status: 'captured', frame: { displayId: 1 } })
   })
 
   it('全局原生捕获最多运行一个任务，跨屏等待槽只保留最新请求', async () => {
@@ -260,5 +323,79 @@ describe('CaptureService 屏幕捕获调度', () => {
       frame: { displayId: 1 }
     })
     grabDisplay.mockRestore()
+  })
+
+  // ---------- 区域抓屏（grabRegionBelowWindow）边界 ----------
+
+  it('未启用原生捕获时区域抓屏直接返回 unavailable，不入原生队列', async () => {
+    const service = new CaptureService({ nativeMacCapture: false })
+
+    await expect(
+      service.grabRegionBelowWindow(1, Buffer.from('window'), { x: 10, y: 11, width: 100, height: 80 })
+    ).resolves.toEqual({ status: 'unavailable' })
+    expect(nativeMocks.captureMacRegionBelowWindow).not.toHaveBeenCalled()
+  })
+
+  it('非 darwin 平台即使启用原生捕获也拒绝区域抓屏', async () => {
+    const original = process.platform
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true })
+    try {
+      const service = new CaptureService({ nativeMacCapture: true })
+
+      await expect(
+        service.grabRegionBelowWindow(1, Buffer.from('window'), { x: 10, y: 11, width: 100, height: 80 })
+      ).resolves.toEqual({ status: 'unavailable' })
+      expect(nativeMocks.captureMacRegionBelowWindow).not.toHaveBeenCalled()
+    } finally {
+      Object.defineProperty(process, 'platform', { value: original, configurable: true })
+    }
+  })
+
+  it('原生选区返回 null 或无效 PNG 时降级为 unavailable，不向上抛错', async () => {
+    const service = new CaptureService({ nativeMacCapture: true })
+    const region = { x: 10, y: 11, width: 100, height: 80 }
+
+    nativeMocks.captureMacRegionBelowWindow.mockResolvedValueOnce(null)
+    await expect(service.grabRegionBelowWindow(1, Buffer.from('window'), region))
+      .resolves.toEqual({ status: 'unavailable' })
+
+    // 非法 PNG 会在 pngSize 抛错，runCaptureWork 应吞掉并保持 unavailable
+    nativeMocks.captureMacRegionBelowWindow.mockResolvedValueOnce(Buffer.from('not-a-png'))
+    await expect(service.grabRegionBelowWindow(1, Buffer.from('window'), region))
+      .resolves.toEqual({ status: 'unavailable' })
+    expect(nativeMocks.captureMacRegionBelowWindow).toHaveBeenCalledTimes(2)
+  })
+
+  it('尺寸匹配的区域 PNG 返回完整 CaptureFrame 与正确 base64 dataURL', async () => {
+    const service = new CaptureService({ nativeMacCapture: true })
+    const region = { x: 10, y: 11, width: 100, height: 80 }
+    const pngBuffer = png(100, 80)
+    nativeMocks.captureMacRegionBelowWindow.mockResolvedValueOnce(pngBuffer)
+
+    const result = await service.grabRegionBelowWindow(1, Buffer.from('window'), region)
+    expect(result).toMatchObject({
+      status: 'captured',
+      cropped: true,
+      frame: {
+        displayId: 1,
+        dataURL: `data:image/png;base64,${pngBuffer.toString('base64')}`,
+        display: { id: 1, bounds: { x: 0, y: 0, width: 1920, height: 1080 }, scaleFactor: 2 }
+      }
+    })
+    if (result.status === 'captured') {
+      expect(result.frame.dataURL.startsWith('data:image/png;base64,')).toBe(true)
+      expect(Number.isFinite(result.frame.capturedAt)).toBe(true)
+    }
+  })
+
+  it('全屏 / below-window 捕获结果不带 cropped 标记', async () => {
+    const service = new CaptureService({ nativeMacCapture: true })
+    nativeMocks.captureMacDisplayBelowWindow.mockResolvedValueOnce(png(3840, 2160))
+
+    const result = await service.grabDisplayBelowWindow(1, Buffer.from('window'))
+    expect(result).toMatchObject({ status: 'captured' })
+    if (result.status === 'captured') {
+      expect('cropped' in result).toBe(false)
+    }
   })
 })

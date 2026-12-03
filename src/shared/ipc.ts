@@ -13,6 +13,7 @@ import type {
   PinCreatePayload,
   PinWindowState,
   Point,
+  Rect,
   TranslateResult,
   WindowContext
 } from './types'
@@ -24,6 +25,10 @@ export const IPC = {
   CaptureStart: 'capture:start',
   /** R→M invoke：滚动截图自动抓帧 */
   CaptureFrame: 'capture:frame',
+  /** R→M invoke：滚动截图只采集物理像素选区，失败时返回干净的全屏帧 */
+  CaptureScrollRegion: 'capture:scroll-region',
+  /** R→M invoke：向当前截图选区内的显示器位置提交向下滚轮事件 */
+  CaptureScrollAt: 'capture:scroll-at',
   /** R→M send：关闭所有遮罩窗 */
   CaptureCancel: 'capture:cancel',
   /** M→R send：会话已结束，常驻遮罩渲染器应释放上一张大图/Canvas */
@@ -107,6 +112,31 @@ export interface CaptureFramePayload {
   capturedAt: number
   /** 预览/工具条压入选区时临时隐藏遮罩，避免 UI 被截入长图。 */
   hideOverlay?: boolean
+}
+
+export interface CaptureScrollRegionPayload {
+  displayId: number
+  /** 发起请求的活动截图会话 token。 */
+  capturedAt: number
+  /** 相对显示器原点的物理像素选区，而非通常的 DIP Rect。 */
+  regionPhysical: Rect
+}
+
+export interface CaptureScrollRegionResult {
+  dataURL: string
+  /** true 表示 dataURL 仅包含 regionPhysical；false 表示完整显示器帧，由渲染层裁剪。 */
+  cropped: boolean
+}
+
+export interface CaptureScrollAtPayload {
+  displayId: number
+  /** 发起请求的活动截图会话 token。 */
+  capturedAt: number
+  /** 本显示器内的逻辑坐标（DIP），由主进程换算为全局坐标。 */
+  x: number
+  y: number
+  /** 向下滚动的像素步长，范围 1..1200。 */
+  pixels: number
 }
 
 export interface CaptureHotkeyPayload {
@@ -197,6 +227,10 @@ export interface SnipAPI {
   startCapture(mode: CaptureMode): Promise<void>
   /** 滚动截图自动抓帧；仅 UI 与选区重叠时需要隐藏遮罩。 */
   grabFrame(displayId: number, capturedAt: number, hideOverlay?: boolean): Promise<CaptureFrame>
+  /** regionPhysical 相对显示器、以物理像素计；cropped=false 时返回全屏供渲染层裁剪。 */
+  grabScrollRegion(displayId: number, capturedAt: number, regionPhysical: Rect): Promise<CaptureScrollRegionResult>
+  /** 在选区内的显示器相对 DIP 点向下滚动；缺少 macOS 辅助功能权限时拒绝。 */
+  scrollCaptureAt(displayId: number, capturedAt: number, x: number, y: number, pixels: number): Promise<void>
   cancelCapture(): void
   onCaptureInit(cb: (d: CaptureInitData) => void): () => void
   /** React 已提交当前 init-data，且随后已跨过两个 requestAnimationFrame。 */

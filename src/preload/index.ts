@@ -8,6 +8,7 @@ import type {
   CaptureCursorPayload,
   CaptureHotkeyPayload,
   CapturePresentedPayload,
+  CaptureScrollRegionResult,
   ExportSaveResult,
   PermissionStatusResult,
   PinCreateResult,
@@ -23,6 +24,7 @@ import type {
   ColorSample,
   PinCreatePayload,
   PinWindowState,
+  Rect,
   TranslateResult,
   WindowContext
 } from '../shared/types'
@@ -41,6 +43,12 @@ const api: SnipAPI = {
   },
   grabFrame(displayId: number, capturedAt: number, hideOverlay = false): Promise<CaptureFrame> {
     return ipcRenderer.invoke(IPC.CaptureFrame, { displayId, capturedAt, hideOverlay })
+  },
+  grabScrollRegion(displayId: number, capturedAt: number, regionPhysical: Rect): Promise<CaptureScrollRegionResult> {
+    return ipcRenderer.invoke(IPC.CaptureScrollRegion, { displayId, capturedAt, regionPhysical })
+  },
+  scrollCaptureAt(displayId: number, capturedAt: number, x: number, y: number, pixels: number): Promise<void> {
+    return ipcRenderer.invoke(IPC.CaptureScrollAt, { displayId, capturedAt, x, y, pixels })
   },
   cancelCapture(): void {
     ipcRenderer.send(IPC.CaptureCancel)

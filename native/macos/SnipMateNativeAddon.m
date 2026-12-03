@@ -1,11 +1,13 @@
 #import <Foundation/Foundation.h>
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <ApplicationServices/ApplicationServices.h>
 #import <ImageIO/ImageIO.h>
 #import <Vision/Vision.h>
 #include <node_api.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 static napi_value undefinedValue(napi_env env) {
   napi_value value;
@@ -376,6 +378,15 @@ static CGImageRef createDisplayImageBelowWindow(uint32_t displayId, CGWindowID w
   return image;
 }
 
+static CGImageRef createRegionImageBelowWindow(CGRect rect, CGWindowID windowId) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  CGImageRef image = CGWindowListCreateImage(
+      rect, kCGWindowListOptionOnScreenBelowWindow, windowId, kCGWindowImageDefault);
+#pragma clang diagnostic pop
+  return image;
+}
+
 /*
  * Electron 在 macOS 上把 BrowserWindow.getNativeWindowHandle() 暴露为 NSView*。
  * 通过该 view 所在的 NSWindow.windowNumber 获得 CGWindowID，再以
@@ -420,6 +431,8 @@ typedef struct {
   uint32_t displayId;
   CGWindowID windowId;
   bool belowWindow;
+  bool region;
+  CGRect regionRect;
   void *pngBytes;
   size_t pngLength;
   const char *error;
@@ -429,9 +442,11 @@ static void executeCapture(napi_env env, void *data) {
   (void)env;
   CaptureWork *job = data;
   @autoreleasepool {
-    CGImageRef image = job->belowWindow
-        ? createDisplayImageBelowWindow(job->displayId, job->windowId)
-        : createDisplayImage(job->displayId);
+    CGImageRef image = job->region
+        ? createRegionImageBelowWindow(job->regionRect, job->windowId)
+        : job->belowWindow
+          ? createDisplayImageBelowWindow(job->displayId, job->windowId)
+          : createDisplayImage(job->displayId);
     if (image == NULL) {
       job->error = "CGWindowListCreateImage failed";
       return;
@@ -512,6 +527,7 @@ static napi_value queueCapture(
     uint32_t displayId,
     CGWindowID windowId,
     bool belowWindow,
+    const CGRect *regionRect,
     const char *resourceNameText) {
   CaptureWork *job = calloc(1, sizeof(CaptureWork));
   if (job == NULL) {
@@ -521,6 +537,10 @@ static napi_value queueCapture(
   job->displayId = displayId;
   job->windowId = windowId;
   job->belowWindow = belowWindow;
+  if (regionRect != NULL) {
+    job->region = true;
+    job->regionRect = *regionRect;
+  }
 
   napi_value promise;
   napi_value resourceName;
@@ -568,7 +588,7 @@ static napi_value captureDisplayAsync(napi_env env, napi_callback_info info) {
     return undefinedValue(env);
   }
   return queueCapture(
-      env, displayId, kCGNullWindowID, false, "SnipMateCaptureDisplay");
+      env, displayId, kCGNullWindowID, false, NULL, "SnipMateCaptureDisplay");
 }
 
 static napi_value captureDisplayBelowWindowAsync(napi_env env, napi_callback_info info) {
@@ -593,7 +613,107 @@ static napi_value captureDisplayBelowWindowAsync(napi_env env, napi_callback_inf
     return undefinedValue(env);
   }
   return queueCapture(
-      env, displayId, windowId, true, "SnipMateCaptureBelowWindow");
+      env, displayId, windowId, true, NULL, "SnipMateCaptureBelowWindow");
+}
+
+/*
+ * 坐标为全局显示器逻辑坐标（DIP）。只对选区调用 CGWindowListCreateImage，
+ * 避免对完整显示器编码 PNG；尺寸是否与物理像素一致由主进程在返回后校验。
+ */
+static napi_value captureRegionBelowWindowAsync(napi_env env, napi_callback_info info) {
+  size_t argc = 6;
+  napi_value argv[6];
+  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  uint32_t displayId = 0;
+  if (argc != 6 ||
+      napi_get_value_uint32(env, argv[0], &displayId) != napi_ok || displayId == 0) {
+    napi_throw_type_error(env, NULL, "captureRegionBelowWindowAsync requires display id, window handle and DIP rect");
+    return undefinedValue(env);
+  }
+
+  CGWindowID windowId = kCGNullWindowID;
+  const char *handleError = NULL;
+  if (!windowIdFromHandle(env, argv[1], &windowId, &handleError)) {
+    napi_throw_type_error(env, NULL, handleError);
+    return undefinedValue(env);
+  }
+
+  double x, y, width, height;
+  if (napi_get_value_double(env, argv[2], &x) != napi_ok ||
+      napi_get_value_double(env, argv[3], &y) != napi_ok ||
+      napi_get_value_double(env, argv[4], &width) != napi_ok ||
+      napi_get_value_double(env, argv[5], &height) != napi_ok ||
+      !isfinite(x) || !isfinite(y) || !isfinite(width) || !isfinite(height) ||
+      width <= 0 || height <= 0) {
+    napi_throw_type_error(env, NULL, "invalid capture region");
+    return undefinedValue(env);
+  }
+
+  CGRect bounds = CGDisplayBounds((CGDirectDisplayID)displayId);
+  if (CGRectIsEmpty(bounds) ||
+      x < CGRectGetMinX(bounds) - 1e-6 || y < CGRectGetMinY(bounds) - 1e-6 ||
+      x + width > CGRectGetMaxX(bounds) + 1e-6 ||
+      y + height > CGRectGetMaxY(bounds) + 1e-6) {
+    napi_throw_range_error(env, NULL, "capture region outside display bounds");
+    return undefinedValue(env);
+  }
+
+  CGRect rect = CGRectMake(x, y, width, height);
+  return queueCapture(env, displayId, windowId, true, &rect, "SnipMateCaptureRegionBelowWindow");
+}
+
+/*
+ * CGEvent 使用以主显示器左上角为原点的全局显示器逻辑坐标（DIP），
+ * 与 Electron screen 的显示器 bounds 坐标一致；仅投递滚轮，不改变鼠标位置或焦点。
+ */
+static napi_value sendScrollAt(napi_env env, napi_callback_info info) {
+  size_t argc = 3;
+  napi_value argv[3];
+  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  double x = 0;
+  double y = 0;
+  double pixels = 0;
+  if (argc != 3 ||
+      napi_get_value_double(env, argv[0], &x) != napi_ok ||
+      napi_get_value_double(env, argv[1], &y) != napi_ok ||
+      napi_get_value_double(env, argv[2], &pixels) != napi_ok ||
+      !isfinite(x) || !isfinite(y) || !isfinite(pixels) ||
+      pixels < 1 || pixels > 1200) {
+    napi_throw_type_error(env, NULL, "invalid scroll position or pixels (1..1200)");
+    return undefinedValue(env);
+  }
+
+  CGPoint point = CGPointMake(x, y);
+  uint32_t displayCount = 0;
+  CGDirectDisplayID displayId = kCGNullDirectDisplay;
+  if (CGGetDisplaysWithPoint(point, 1, &displayId, &displayCount) != kCGErrorSuccess ||
+      displayCount == 0) {
+    napi_throw_type_error(env, NULL, "scroll position is outside the displays");
+    return undefinedValue(env);
+  }
+
+  if (!AXIsProcessTrusted()) {
+    NSDictionary *options = @{ (__bridge id)kAXTrustedCheckOptionPrompt: @YES };
+    if (!AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options)) {
+      napi_throw_error(env, NULL, "需要在系统设置中授予辅助功能权限后重试滚动截图");
+      return undefinedValue(env);
+    }
+  }
+
+  CGEventRef scroll = CGEventCreateScrollWheelEvent(
+      NULL, kCGScrollEventUnitPixel, 1, -(int32_t)lround(pixels));
+  if (scroll == NULL) {
+    napi_throw_error(env, NULL, "无法创建 macOS 滚轮事件");
+    return undefinedValue(env);
+  }
+  CGEventSetLocation(scroll, point);
+  CGEventPost(kCGHIDEventTap, scroll);
+  CFRelease(scroll);
+
+  // CGEventPost 不报告目标窗口是否消费事件；上层从下一帧判断真实位移。
+  napi_value posted;
+  napi_get_boolean(env, true, &posted);
+  return posted;
 }
 
 static napi_value init(napi_env env, napi_value exports) {
@@ -603,9 +723,11 @@ static napi_value init(napi_env env, napi_value exports) {
     { "captureDisplayAsync", NULL, captureDisplayAsync, NULL, NULL, NULL, napi_default, NULL },
     { "captureDisplayBelowWindow", NULL, captureDisplayBelowWindow, NULL, NULL, NULL, napi_default, NULL },
     { "captureDisplayBelowWindowAsync", NULL, captureDisplayBelowWindowAsync, NULL, NULL, NULL, napi_default, NULL },
-    { "recognizeTextAsync", NULL, recognizeTextAsync, NULL, NULL, NULL, napi_default, NULL }
+    { "captureRegionBelowWindowAsync", NULL, captureRegionBelowWindowAsync, NULL, NULL, NULL, napi_default, NULL },
+    { "recognizeTextAsync", NULL, recognizeTextAsync, NULL, NULL, NULL, napi_default, NULL },
+    { "sendScrollAt", NULL, sendScrollAt, NULL, NULL, NULL, napi_default, NULL }
   };
-  napi_define_properties(env, exports, 6, properties);
+  napi_define_properties(env, exports, 8, properties);
   return exports;
 }
 

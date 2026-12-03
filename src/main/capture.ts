@@ -10,11 +10,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { desktopCapturer, screen, systemPreferences } from 'electron'
 import type { Display } from 'electron'
-import type { CaptureFrame, DisplayInfo, PermissionState } from '../shared/types'
+import type { CaptureFrame, DisplayInfo, PermissionState, Rect } from '../shared/types'
 import {
   canCaptureMacDisplayBelowWindow,
+  canCaptureMacRegionBelowWindow,
   captureMacDisplay,
-  captureMacDisplayBelowWindow
+  captureMacDisplayBelowWindow,
+  captureMacRegionBelowWindow
 } from './native-helper'
 
 function toDisplayInfo(display: Display): DisplayInfo {
@@ -43,9 +45,10 @@ function pngSize(buffer: Buffer): { width: number; height: number } {
 }
 
 interface CaptureWorkRequest {
-  kind: 'below-window' | 'display'
+  kind: 'below-window' | 'region-below-window' | 'display'
   display: Display
   nativeWindowHandle?: Buffer
+  regionPhysical?: Rect
   signal?: AbortSignal
   resolve: (result: CaptureAttemptResult) => void
   settled: boolean
@@ -58,7 +61,7 @@ interface CaptureWorkLane {
 }
 
 export type CaptureAttemptResult =
-  | { status: 'captured'; frame: CaptureFrame }
+  | { status: 'captured'; frame: CaptureFrame; cropped?: true }
   | { status: 'unavailable' }
   | { status: 'cancelled' }
 
@@ -180,6 +183,23 @@ export class CaptureService {
     return this.enqueueCaptureWork('below-window', displayId, signal, nativeWindowHandle)
   }
 
+  /** 仅对选区做原生 PNG 编码；旧 addon 或尺寸不匹配由上层回退干净全屏帧。 */
+  grabRegionBelowWindow(
+    displayId: number,
+    nativeWindowHandle: Buffer,
+    regionPhysical: Rect,
+    signal?: AbortSignal
+  ): Promise<CaptureAttemptResult> {
+    if (
+      !this.nativeMacCapture ||
+      process.platform !== 'darwin' ||
+      !canCaptureMacRegionBelowWindow()
+    ) {
+      return Promise.resolve(CAPTURE_UNAVAILABLE)
+    }
+    return this.enqueueCaptureWork('region-below-window', displayId, signal, nativeWindowHandle, regionPhysical)
+  }
+
   /** 会话兼容抓屏也必须进入同一全局通道，不能绕过单飞。 */
   grabDisplayForSession(
     displayId: number,
@@ -222,7 +242,8 @@ export class CaptureService {
     kind: CaptureWorkRequest['kind'],
     displayId: number,
     signal?: AbortSignal,
-    nativeWindowHandle?: Buffer
+    nativeWindowHandle?: Buffer,
+    regionPhysical?: Rect
   ): Promise<CaptureAttemptResult> {
     if (this.shuttingDown || signal?.aborted) return Promise.resolve(CAPTURE_CANCELLED)
     const display =
@@ -233,6 +254,7 @@ export class CaptureService {
         kind,
         display,
         nativeWindowHandle,
+        regionPhysical,
         signal,
         resolve,
         settled: false
@@ -268,6 +290,39 @@ export class CaptureService {
           if (!this.shuttingDown && !request.settled && !request.signal?.aborted) {
             result = { status: 'captured', frame }
           }
+        } else if (request.kind === 'region-below-window') {
+          const region = request.regionPhysical!
+          const scale = request.display.scaleFactor
+          const bounds = request.display.bounds
+          const nativePng = await captureMacRegionBelowWindow(
+            request.display.id,
+            request.nativeWindowHandle!,
+            {
+              x: bounds.x + region.x / scale,
+              y: bounds.y + region.y / scale,
+              width: region.width / scale,
+              height: region.height / scale
+            }
+          )
+          // 原生任务不可中断；取消后不做同步 Base64 转换。
+          if (!this.shuttingDown && !request.settled && !request.signal?.aborted && nativePng) {
+            const size = pngSize(nativePng)
+            if (size.width !== region.width || size.height !== region.height) {
+              throw new Error(
+                `选区映射尺寸不匹配：期望 ${region.width}x${region.height}，实际 ${size.width}x${size.height}`
+              )
+            }
+            result = {
+              status: 'captured',
+              cropped: true,
+              frame: {
+                displayId: request.display.id,
+                dataURL: `data:image/png;base64,${nativePng.toString('base64')}`,
+                display: toDisplayInfo(request.display),
+                capturedAt: Date.now()
+              }
+            }
+          }
         } else {
           const startedAt = performance.now()
           const nativePng = await captureMacDisplayBelowWindow(
@@ -300,7 +355,9 @@ export class CaptureService {
         console.warn(
           request.kind === 'below-window'
             ? '[capture] macOS 窗口下方捕获失败，回退兼容路径:'
-            : '[capture] 兼容捕获失败:',
+            : request.kind === 'region-below-window'
+              ? '[capture] macOS 选区捕获尺寸不符，回退全屏路径:'
+              : '[capture] 兼容捕获失败:',
           error
         )
       }

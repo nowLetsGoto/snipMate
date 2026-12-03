@@ -7,7 +7,12 @@ export type ScrollCaptureStatus =
   | 'starting'
   | 'waiting'
   | 'capturing'
-  | 'no-overlap'
+  /** 由系统滚轮小步驱动，每帧验证后才继续下一步。 */
+  | 'auto'
+  /** 连续多次滚轮未产生新增内容，判定已到页面底部。 */
+  | 'completed'
+  /** 帧间已无可信重叠（滚动过快）：停止追加，等待用户回到中断处自动续采。 */
+  | 'paused'
   | 'error'
 
 export interface ScrollCapturePanelProps {
@@ -22,17 +27,26 @@ export interface ScrollCapturePanelProps {
   onCopy: () => void
   onSave: () => void
   onPin: () => void
+  /** 选区底部自动滚动开关：再次点击取消自动滚动。 */
+  autoScrollActive: boolean
+  onToggleAutoScroll: () => void
   previewStyle: React.CSSProperties
   toolbarStyle: React.CSSProperties
+  autoControlStyle: React.CSSProperties
 }
 
 const STATUS_TEXT: Record<ScrollCaptureStatus, string> = {
   starting: '准备中',
   waiting: '等待滚动',
   capturing: '正在采集',
-  'no-overlap': '滚动过快',
+  auto: '自动滚动中',
+  completed: '已到页面底部',
+  paused: '已暂停采集',
   error: '采集失败'
 }
+
+/** 预览只需近实时；高频采集时避免每帧重绘整张长图阻塞抓帧与拼接。 */
+const PREVIEW_THROTTLE_MS = 180
 
 export function ScrollCapturePanel(props: ScrollCapturePanelProps): React.JSX.Element {
   const {
@@ -47,17 +61,46 @@ export function ScrollCapturePanel(props: ScrollCapturePanelProps): React.JSX.El
     onCopy,
     onSave,
     onPin,
+    autoScrollActive,
+    onToggleAutoScroll,
     previewStyle,
-    toolbarStyle
+    toolbarStyle,
+    autoControlStyle
   } = props
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const lastPreviewAtRef = useRef(0)
+  const pendingPreviewRef = useRef<number | null>(null)
   const canExport = frameCount > 0 && !exporting
 
   useEffect(() => {
     const canvas = canvasRef.current
     if (!canvas || frameCount === 0) return
-    renderPreview(canvas)
+    const draw = (): void => {
+      pendingPreviewRef.current = null
+      const current = canvasRef.current
+      if (!current) return
+      lastPreviewAtRef.current = performance.now()
+      renderPreview(current)
+    }
+    const elapsed = performance.now() - lastPreviewAtRef.current
+    if (elapsed >= PREVIEW_THROTTLE_MS) {
+      draw()
+      return
+    }
+    // 已排队一次最新预览即可；高频帧不应反复取消定时器而让预览永不刷新。
+    if (pendingPreviewRef.current === null) {
+      pendingPreviewRef.current = window.setTimeout(draw, PREVIEW_THROTTLE_MS - elapsed)
+    }
   }, [frameCount, previewVersion, renderPreview])
+
+  useEffect(() => {
+    return () => {
+      if (pendingPreviewRef.current !== null) {
+        window.clearTimeout(pendingPreviewRef.current)
+        pendingPreviewRef.current = null
+      }
+    }
+  }, [])
 
   // ignoreMouseEvents(true, { forward:true }) 仍会转发 move；悬停 UI 时临时接管点击。
   const handleEnter = useCallback((): void => {
@@ -79,9 +122,9 @@ export function ScrollCapturePanel(props: ScrollCapturePanelProps): React.JSX.El
           <div className="flex min-w-0 items-center gap-2">
             <span
               className={`h-2 w-2 shrink-0 rounded-full ${
-                status === 'error' || status === 'no-overlap'
+                status === 'error' || status === 'paused'
                   ? 'bg-danger'
-                  : busy
+                  : busy || status === 'auto'
                     ? 'animate-pulse bg-primary'
                     : 'bg-accent'
               }`}
@@ -152,6 +195,28 @@ export function ScrollCapturePanel(props: ScrollCapturePanelProps): React.JSX.El
           <Icon name="check" />
         </button>
       </div>
+
+      {/* 选区底部：点击开始自动滚动，再次点击取消；悬停时临时接管鼠标点击。 */}
+      <button
+        type="button"
+        className={`absolute flex select-none items-center justify-center gap-2 rounded-card border px-3 text-xs font-medium shadow-pop transition-colors ${
+          autoScrollActive
+            ? 'border-primary bg-primary text-white'
+            : 'border-mist bg-paper text-ink hover:border-primary'
+        } ${exporting ? 'cursor-not-allowed opacity-40' : ''}`}
+        style={autoControlStyle}
+        aria-pressed={autoScrollActive}
+        title={autoScrollActive ? '停止自动滚动截图' : '开始自动滚动截图'}
+        disabled={exporting}
+        onMouseEnter={handleEnter}
+        onMouseLeave={handleLeave}
+        onMouseDown={(event) => event.stopPropagation()}
+        onClick={onToggleAutoScroll}
+      >
+        <Icon name="scroll" />
+        <span>{autoScrollActive ? '停止自动滚动' : '自动滚动截图'}</span>
+        {autoScrollActive && <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-white" />}
+      </button>
     </>
   )
 }

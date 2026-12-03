@@ -2,6 +2,7 @@ import { constants, accessSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { app } from 'electron'
+import type { Rect } from '../shared/types'
 import type { RawWindow } from './window-detect-utils'
 
 const ADDON_NAME = 'snipmate-native.node'
@@ -21,6 +22,17 @@ interface MacNativeAddon {
     displayId: number,
     nativeWindowHandle: Buffer
   ) => Promise<Buffer>
+  /** rect 为全局显示器逻辑坐标（DIP），由主进程从显示器原点及物理像素换算。 */
+  captureRegionBelowWindowAsync?: (
+    displayId: number,
+    nativeWindowHandle: Buffer,
+    x: number,
+    y: number,
+    width: number,
+    height: number
+  ) => Promise<Buffer>
+  /** true 仅表示系统滚轮事件已提交，目标是否滚动由后续截图帧确认。 */
+  sendScrollAt?: (x: number, y: number, pixels: number) => boolean
 }
 
 let resolvedAddon: MacNativeAddon | null | undefined
@@ -51,6 +63,14 @@ export function hasMacNativeAddon(): boolean {
   return loadMacNativeAddon() !== null
 }
 
+/** 在全局显示器逻辑坐标（DIP）投递向下滚轮；未投递时必须抛错。 */
+export function sendMacScrollAt(x: number, y: number, pixels: number): void {
+  if (process.platform !== 'darwin') throw new Error('自动滚动截图仅支持 macOS')
+  const sendScroll = loadMacNativeAddon()?.sendScrollAt
+  if (typeof sendScroll !== 'function') throw new Error('macOS 原生滚动组件不可用，请重新构建原生组件')
+  if (sendScroll(x, y, pixels) !== true) throw new Error('macOS 滚轮事件未成功提交')
+}
+
 /**
  * 使用 macOS Vision 识别图片文字。
  * 返回 null 表示当前平台/旧版 helper 不支持或 Vision 执行失败，调用方应回退。
@@ -67,6 +87,11 @@ export async function recognizeMacText(
     console.warn('[SnipMate] macOS Vision OCR failed, falling back to Tesseract:', error)
     return null
   }
+}
+
+/** 新版 helper 是否支持直接编码窗口下方的选区，而非完整显示器。 */
+export function canCaptureMacRegionBelowWindow(): boolean {
+  return typeof loadMacNativeAddon()?.captureRegionBelowWindowAsync === 'function'
 }
 
 /** 新版 helper 是否支持在可见遮罩窗下方无闪烁抓屏。 */
@@ -108,6 +133,27 @@ export async function captureMacDisplayBelowWindow(
     }
     return null
   } catch {
+    return null
+  }
+}
+
+/** 抓取指定遮罩窗下方的全局 DIP 矩形；失败返回 null 触发干净全屏回退。 */
+export async function captureMacRegionBelowWindow(
+  displayId: number,
+  nativeWindowHandle: Buffer,
+  rect: Rect
+): Promise<Buffer | null> {
+  try {
+    return (await loadMacNativeAddon()?.captureRegionBelowWindowAsync?.(
+      displayId,
+      nativeWindowHandle,
+      rect.x,
+      rect.y,
+      rect.width,
+      rect.height
+    )) ?? null
+  } catch (error) {
+    console.warn('[capture] macOS 原生选区捕获失败，回退全屏路径:', error)
     return null
   }
 }

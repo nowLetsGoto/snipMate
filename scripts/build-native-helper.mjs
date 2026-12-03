@@ -33,6 +33,10 @@ const result = spawnSync(
     'AppKit',
     '-framework',
     'CoreGraphics',
+    // AXIsProcessTrusted / AXIsProcessTrustedWithOptions 位于此框架；
+    // AppKit 目前只是间接引入，显式链接可避免不同 SDK 下出现未解析符号。
+    '-framework',
+    'ApplicationServices',
     '-framework',
     'ImageIO',
     '-framework',

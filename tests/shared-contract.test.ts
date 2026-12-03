@@ -53,8 +53,8 @@ describe('IPC 通道常量', () => {
 
   it('通道数量与设计一致（新增/删除通道需同步更新契约）', () => {
     // CapturePresented('capture:presented') 是定位层 React commit + 双 rAF
-    // 呈现回执；主进程只在收到它后启动系统抓屏。
-    expect(entries.length).toBe(31)
+    // 呈现回执；滚动区域抓屏和自动滚轮均受会话令牌保护。
+    expect(entries.length).toBe(33)
   })
 })
 

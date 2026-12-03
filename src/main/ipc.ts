@@ -3,12 +3,15 @@
  */
 import { dirname, join } from 'node:path'
 import { writeFile } from 'node:fs/promises'
-import { BrowserWindow, Menu, app, clipboard, dialog, ipcMain, nativeImage, shell } from 'electron'
+import { BrowserWindow, Menu, app, clipboard, dialog, ipcMain, nativeImage, screen, shell } from 'electron'
 import { IPC } from '../shared/ipc'
 import type {
   CaptureFramePayload,
   CaptureIgnoreMousePayload,
   CapturePresentedPayload,
+  CaptureScrollAtPayload,
+  CaptureScrollRegionPayload,
+  CaptureScrollRegionResult,
   CaptureStartPayload,
   ExportCopyPayload,
   ExportSavePayload,
@@ -27,6 +30,7 @@ import type {
   TranslateResult
 } from '../shared/types'
 import type { CaptureService } from './capture'
+import { sendMacScrollAt } from './native-helper'
 import type { SettingsStore } from './settings'
 import type { ShortcutManager } from './shortcuts'
 import type { TrayController } from './tray'
@@ -129,6 +133,128 @@ export class IpcRouter {
       } finally {
         if (isCurrentSession()) windowManager.setCaptureWindowsOpacity(1)
       }
+    })
+
+    ipcMain.handle(
+      IPC.CaptureScrollRegion,
+      async (event, payload: CaptureScrollRegionPayload): Promise<CaptureScrollRegionResult> => {
+        const captureWindow = BrowserWindow.fromWebContents(event.sender)
+        const isCurrentSession = (): boolean =>
+          !!captureWindow &&
+          !captureWindow.isDestroyed() &&
+          !!payload &&
+          Number.isSafeInteger(payload.displayId) &&
+          Number.isSafeInteger(payload.capturedAt) &&
+          windowManager.isCurrentCaptureSession(captureWindow, payload.displayId, payload.capturedAt)
+        if (!isCurrentSession()) throw new Error('截图会话已结束')
+        const captureSignal = windowManager.getCaptureSessionSignal(
+          captureWindow!, payload.displayId, payload.capturedAt
+        )
+        if (!captureSignal) throw new Error('截图会话已结束')
+
+        const display = screen.getAllDisplays().find((item) => item.id === payload.displayId)
+        const region = payload.regionPhysical
+        if (!display || !region || typeof region !== 'object') {
+          throw new Error('无效的显示器物理像素选区')
+        }
+        const { x, y, width, height } = region
+        const physicalWidth = Math.round(display.bounds.width * display.scaleFactor)
+        const physicalHeight = Math.round(display.bounds.height * display.scaleFactor)
+        if (
+          !Number.isFinite(x) || !Number.isFinite(y) ||
+          !Number.isFinite(width) || !Number.isFinite(height) ||
+          x < 0 || y < 0 || width <= 0 || height <= 0 ||
+          x + width > physicalWidth || y + height > physicalHeight
+        ) {
+          throw new Error('选区必须在当前显示器物理像素边界内')
+        }
+        const regionPhysical = {
+          x: Math.round(x), y: Math.round(y),
+          width: Math.round(width), height: Math.round(height)
+        }
+        if (
+          regionPhysical.width < 1 || regionPhysical.height < 1 ||
+          regionPhysical.x + regionPhysical.width > physicalWidth ||
+          regionPhysical.y + regionPhysical.height > physicalHeight
+        ) {
+          throw new Error('选区取整后超出当前显示器物理像素边界')
+        }
+        const nativeWindowHandle = captureWindow!.getNativeWindowHandle()
+        const regionCapture = await captureService.grabRegionBelowWindow(
+          payload.displayId, nativeWindowHandle, regionPhysical, captureSignal
+        )
+        if (!isCurrentSession()) throw new Error('截图会话已结束')
+        if (regionCapture.status === 'captured') {
+          return { dataURL: regionCapture.frame.dataURL, cropped: true }
+        }
+        if (regionCapture.status === 'cancelled') {
+          throw new Error('本次滚动帧已被更新的抓屏请求替代')
+        }
+
+        // 不支持或选区 PNG 尺寸异常：先尝试窗口下方的干净全屏帧。
+        const cleanCapture = await captureService.grabDisplayBelowWindow(
+          payload.displayId, nativeWindowHandle, captureSignal
+        )
+        if (!isCurrentSession()) throw new Error('截图会话已结束')
+        if (cleanCapture.status === 'captured') {
+          return { dataURL: cleanCapture.frame.dataURL, cropped: false }
+        }
+        if (cleanCapture.status === 'cancelled') {
+          throw new Error('本次滚动帧已被更新的抓屏请求替代')
+        }
+
+        // 旧 addon / 非 macOS：遮罩全透明后才走既有全屏捕获，避免 UI 入画。
+        // 一旦开始隐藏，无论等待期间会话是否失效、fallback 是否抛错，
+        // 都必须恢复遮罩不透明度；否则复用的窗池会永久留在透明态。
+        windowManager.setCaptureWindowsOpacity(0)
+        try {
+          await delay(32)
+          if (!isCurrentSession()) throw new Error('截图会话已结束')
+          const fallback = await captureService.grabDisplayForSession(
+            payload.displayId, captureSignal
+          )
+          if (!isCurrentSession()) throw new Error('截图会话已结束')
+          if (fallback.status === 'captured') {
+            return { dataURL: fallback.frame.dataURL, cropped: false }
+          }
+          if (fallback.status === 'cancelled') {
+            throw new Error('本次滚动帧已被更新的抓屏请求替代')
+          }
+          throw new Error('无法捕获当前显示器')
+        } finally {
+          windowManager.setCaptureWindowsOpacity(1)
+        }
+      }
+    )
+
+    ipcMain.handle(IPC.CaptureScrollAt, (event, payload: CaptureScrollAtPayload): void => {
+      const captureWindow = BrowserWindow.fromWebContents(event.sender)
+      if (
+        !payload ||
+        !captureWindow ||
+        captureWindow.isDestroyed() ||
+        !Number.isSafeInteger(payload.displayId) ||
+        !Number.isSafeInteger(payload.capturedAt) ||
+        !windowManager.isCurrentCaptureSession(captureWindow, payload.displayId, payload.capturedAt)
+      ) {
+        throw new Error('截图会话已结束')
+      }
+      if (process.platform !== 'darwin') throw new Error('自动滚动截图仅支持 macOS')
+
+      const display = screen.getAllDisplays().find((item) => item.id === payload.displayId)
+      const { x, y, pixels } = payload
+      if (
+        !display ||
+        !Number.isFinite(x) || !Number.isFinite(y) ||
+        x < 0 || x >= display.bounds.width ||
+        y < 0 || y >= display.bounds.height ||
+        !Number.isFinite(pixels) || pixels < 1 || pixels > 1200
+      ) {
+        throw new Error('滚动位置必须在当前显示器内，滚动步长应为 1–1200 像素')
+      }
+
+      // Electron screen.bounds 与 CGEventSetLocation 均为全局显示器逻辑坐标（DIP）。
+      sendMacScrollAt(display.bounds.x + x, display.bounds.y + y, pixels)
     })
 
     // 窗池化：取消只 hide 不 destroy，下次 F1 直接复用（秒开的关键）

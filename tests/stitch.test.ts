@@ -55,6 +55,80 @@ function makeCodeViewport(
   return { width, height, data, colorSpace: 'srgb' } as unknown as ImageData
 }
 
+/** 模拟白底聊天页：左侧头像/消息气泡，右侧大片空白，头尾可有固定工具栏。 */
+function makeChatViewport(
+  width: number,
+  height: number,
+  scrollTop: number,
+  fixedTop = 0,
+  fixedBottom = 0,
+  noise = false
+): ImageData {
+  const data = new Uint8ClampedArray(width * height * 4)
+  for (let y = 0; y < height; y++) {
+    const inHeader = y < fixedTop
+    const inFooter = y >= height - fixedBottom
+    const docY = scrollTop + y - fixedTop
+    const message = Math.floor(docY / 48)
+    const line = ((docY % 48) + 48) % 48
+    for (let x = 0; x < width; x++) {
+      const index = (y * width + x) * 4
+      let red = 255
+      let green = 255
+      let blue = 255
+      if (inHeader || inFooter) {
+        // 固定栏有少量文字/边框，不依赖整屏纯色刚好相等。
+        if ((inHeader && (y === fixedTop - 1 || (x < 48 && y > 6 && y < 14))) ||
+            (inFooter && (y === height - fixedBottom || (x < 92 && y > height - fixedBottom + 5)))) {
+          red = 171
+          green = 183
+          blue = 199
+        }
+      } else if (x >= 9 && x < 28 && line >= 4 && line < 23) {
+        red = 55 + (message * 37) % 140
+        green = 86 + (message * 31) % 130
+        blue = 130 + (message * 17) % 100
+      } else if (x >= 42 && x < 240 + (message % 3) * 15 && line >= 2 && line < 34) {
+        red = 215
+        green = 230
+        blue = 255
+        if (line >= 9 && line < 25 && (x + message * 13) % 11 < 4) {
+          red = 55 + (message * 19) % 65
+          green = 75 + (message * 7) % 75
+          blue = 110 + (message * 23) % 75
+        }
+      } else if (line === 44 && x < 280) {
+        red = 235
+        green = 237
+        blue = 241
+      }
+      if (noise && (x * 7 + y * 11) % 79 === 0) red = Math.max(0, red - 1)
+      data[index] = red
+      data[index + 1] = green
+      data[index + 2] = blue
+      data[index + 3] = 255
+    }
+  }
+  return { width, height, data, colorSpace: 'srgb' } as unknown as ImageData
+}
+
+/** 两屏中消息模板一模一样，仅一个窄色条标识其消息序号，模拟重复聊天卡片。 */
+function makeRepeatedMessageViewport(scrollTop: number, height = 80): ImageData {
+  const width = 64
+  const frame = makeFrame(width, height, (y) => {
+    const line = (scrollTop + y) % 40
+    return line > 4 && line < 30 ? 0xe9dcba : 0xffffff
+  })
+  for (let y = 0; y < height; y++) {
+    const messageId = Math.floor((scrollTop + y) / 40)
+    const index = (y * width + 1) * 4
+    frame.data[index] = 50 + messageId * 47
+    frame.data[index + 1] = 20 + messageId * 13
+    frame.data[index + 2] = 70 + messageId * 19
+  }
+  return frame
+}
+
 describe('computeRowHashes', () => {
   it('哈希数组长度等于图像高度', () => {
     const img = makeFrame(W, 20, (y) => y + 1)
@@ -194,8 +268,8 @@ describe('findBottomFixedRows', () => {
   it('识别相邻帧中保持原位的顶部导航栏', () => {
     const height = 80
     const fixedRows = 7
-    const prev = makeFrame(W, height, (y) => (y < fixedRows ? 0x445500 + y : 1000 + y))
-    const next = makeFrame(W, height, (y) => (y < fixedRows ? 0x445500 + y : 9000 + y))
+    const prev = makeFrame(W, height, (y) => (y < fixedRows ? 0x445500 + y * 120 : 1000 + y))
+    const next = makeFrame(W, height, (y) => (y < fixedRows ? 0x445500 + y * 120 : 9000 + y))
     expect(findTopFixedRows(prev, next)).toBe(fixedRows)
   })
 })
@@ -302,6 +376,25 @@ describe('StitchEngine', () => {
     expect(canvas.ctx.putImageDataCalls.map((c) => c.dy)).toEqual([0])
   })
 
+  it('滚动过快的帧被丢弃后，回到中断处仍能继续拼接且不重复、不断层', () => {
+    const e = new StitchEngine()
+    const H = 40
+    const ov = 12
+    const first = makeFrame(W, H, (y) => 1000 + y)
+    const jumped = makeFrame(W, H, (y) => 900000 + y * 31)
+    // 用户滚回中断处：头部与最后一个可信帧的尾部重叠 ov 行
+    const back = makeFrame(W, H, (y) => (y < ov ? 1000 + (H - ov) + y : 5000 + y))
+
+    expect(e.appendFrame(first)).toBe('added')
+    // 滚动过快：无可信重叠的帧不进入长图，参照帧保持不动
+    expect(e.appendFrame(jumped)).toBe('no-overlap')
+    expect(e.frameCount).toBe(1)
+    // 回到中断处后自动续采：只追加未见过的行
+    expect(e.appendFrame(back)).toBe('added')
+    expect(e.frameCount).toBe(2)
+    expect(e.outputHeight).toBe(H + (H - ov))
+  })
+
   it('三帧链式重叠的累计偏移正确', () => {
     fake = installFakeDocument()
     const e = new StitchEngine()
@@ -402,6 +495,17 @@ describe('StitchEngine', () => {
     expect(canvas.pixels.at(-1)).toBe(255)
   })
 
+  it('高清视口有轻微抗锯齿噪声时仍能跟上连续滚动', () => {
+    const width = 480
+    const height = 640
+    const delta = 168
+    const e = new StitchEngine()
+    expect(e.appendFrame(makeCodeViewport(width, height, 0, 0))).toBe('added')
+    expect(e.appendFrame(makeCodeViewport(width, height, delta, 1))).toBe('added')
+    expect(e.appendFrame(makeCodeViewport(width, height, delta * 2, 0))).toBe('added')
+    expect(e.outputHeight).toBe(height + delta * 2)
+  })
+
   it('代码页面未滚动但像素轻微波动时不会重复追加整屏', () => {
     const e = new StitchEngine()
     const first = makeCodeViewport(160, 120, 0, 0)
@@ -479,5 +583,109 @@ describe('StitchEngine', () => {
     expect(e.appendFrame(middle)).toBe('added')
     expect(e.appendFrame(upper)).toBe('added')
     expect(e.outputHeight).toBe(fixedTop + contentHeight + delta + fixedBottom)
+  })
+
+  it('重复消息模板有多个同分位移且新内容出现时，不可猜测接缝', () => {
+    const height = 96
+    const first = makeFrame(64, height, (y) => (y % 24 < 8 ? 0xddeeff : 0xffffff))
+    const next = makeFrame(64, height, (y) =>
+      y < 48 ? (y % 24 < 8 ? 0xddeeff : 0xffffff) : 0x223344 + y
+    )
+    const e = new StitchEngine()
+    expect(e.appendFrame(first)).toBe('added')
+    expect(e.appendFrame(next)).toBe('no-overlap')
+    expect(e.outputHeight).toBe(height)
+  })
+
+  it('真实滚动只有少量新像素时不能被重复样式误判为旧帧', () => {
+    const e = new StitchEngine()
+    const height = 96
+    const width = 64
+    const first = makeRepeatedMessageViewport(0, height)
+    expect(e.appendFrame(first)).toBe('added')
+    expect(e.appendFrame(makeRepeatedMessageViewport(4, height))).toBe('added')
+    expect(e.outputHeight).toBe(height + 4)
+  })
+
+  it('高分辨率白底聊天视口带轻微抓帧噪声，仍识别真实位移', () => {
+    const width = 600
+    const height = 900
+    const delta = 215
+    const before = makeChatViewport(width, height, 0)
+    const after = makeChatViewport(width, height, delta, 0, 0, true)
+    const match = findScrollAlignment(before, after)
+    expect(match?.direction).toBe('forward')
+    expect(match?.delta).toBe(delta)
+  })
+
+  it('模拟白底聊天页快速/慢速混合滚动，长图逐像素连续且不重复消息', () => {
+    fake = installFakeDocument()
+    const width = 320
+    const height = 176
+    const offsets = [0, 8, 29, 72, 96, 129, 171, 217, 264]
+    const e = new StitchEngine()
+    for (const offset of offsets) {
+      expect(e.appendFrame(makeChatViewport(width, height, offset)), `位移 ${offset}`).not.toBe('no-overlap')
+    }
+    expect(e.outputHeight).toBe(height + offsets.at(-1)!)
+    e.exportLong()
+    const actual = fake.created[0]
+    expect(actual.height).toBe(height + offsets.at(-1)!)
+    expect(actual.pixels).toEqual(makeChatViewport(width, actual.height, 0).data)
+  })
+
+  it('模拟带顶栏和底栏的聊天页：滚动正文不能被固定区域重复遮盖', () => {
+    fake = installFakeDocument()
+    const width = 320
+    const height = 176
+    const fixedTop = 14
+    const fixedBottom = 18
+    const offsets = [0, 21, 52, 89, 123, 154]
+    const e = new StitchEngine()
+    for (const offset of offsets) {
+      expect(e.appendFrame(makeChatViewport(width, height, offset, fixedTop, fixedBottom))).not.toBe('no-overlap')
+    }
+    expect(e.outputHeight).toBe(height + offsets.at(-1)!)
+    e.exportLong()
+    const actual = fake.created[0]
+    expect(actual.pixels).toEqual(makeChatViewport(width, actual.height, 0, fixedTop, fixedBottom).data)
+  })
+
+  it('固定导航栏与正文混排时正文不在每一帧重复，像素与预期文档一致', () => {
+    fake = installFakeDocument()
+    const width = 320
+    const height = 176
+    const fixedTop = 14
+    const fixedBottom = 18
+    const offsets = [0, 21, 52, 89]
+    const e = new StitchEngine()
+    for (const offset of offsets) {
+      expect(e.appendFrame(makeChatViewport(width, height, offset, fixedTop, fixedBottom))).toBe('added')
+    }
+    e.exportLong()
+    expect(e.outputHeight).toBe(height + offsets.at(-1)!)
+    expect(fake.created[0].pixels).toEqual(makeChatViewport(width, height + offsets.at(-1)!, 0, fixedTop, fixedBottom).data)
+  })
+
+  it('正文仅少量横向细节变化，不可把空白边缘截为固定栏', () => {
+    const first = makeFrame(64, 80, (y) => y < 75 ? 0xfdfdfd : 0xfafafa)
+    const next = makeFrame(64, 80, (y) => y < 75 ? 0xfdfdfd : 0xfafafa)
+    for (let y = 0; y < 80; y++) {
+      const index = (y * 64 + 1) * 4
+      first.data[index] = y
+      next.data[index] = y + 20
+    }
+    expect(findTopFixedRows(first, next)).toBe(0)
+    expect(findBottomFixedRows(first, next)).toBe(0)
+  })
+
+  it('重复样式消息的变化落在稀疏采样之外时，不可误判整屏静止', () => {
+    fake = installFakeDocument()
+    const e = new StitchEngine()
+    expect(e.appendFrame(makeRepeatedMessageViewport(0))).toBe('added')
+    expect(e.appendFrame(makeRepeatedMessageViewport(40))).toBe('added')
+    expect(e.outputHeight).toBe(120)
+    e.exportLong()
+    expect(fake.created[0].pixels).toEqual(makeRepeatedMessageViewport(0, 120).data)
   })
 })
