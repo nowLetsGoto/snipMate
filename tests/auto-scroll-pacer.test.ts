@@ -3,7 +3,11 @@
  * 过快断层暂停与回滚恢复，均不会盲发滚轮或把未验证的帧写入长图。
  */
 import { describe, expect, it } from 'vitest'
-import { AutoScrollPacer, type AutoScrollSnapshot } from '../src/renderer/capture/auto-scroll-pacer'
+import {
+  AutoScrollPacer,
+  formatAutoScrollError,
+  type AutoScrollSnapshot
+} from '../src/renderer/capture/auto-scroll-pacer'
 import { StitchEngine } from '../src/renderer/capture/stitch'
 import { makeFrame } from './helpers/fake-canvas'
 
@@ -29,6 +33,23 @@ function forwardFrame(offset: number, step: number): ImageData {
 }
 
 describe('AutoScrollPacer', () => {
+  it('把辅助功能 IPC 错误转成可操作提示，不直接展示 remote method 前缀', () => {
+    const message = formatAutoScrollError(
+      new Error(
+        "Error invoking remote method 'capture:scroll-at': Error: 需要在系统设置中授予辅助功能权限后重试滚动截图"
+      )
+    )
+    expect(message).toContain('辅助功能')
+    expect(message).toContain('系统设置')
+    expect(message).not.toContain('remote method')
+  })
+
+  it('普通抓帧错误去掉 IPC 前缀但保留原因', () => {
+    expect(
+      formatAutoScrollError(new Error("Error invoking remote method 'capture:scroll-at': Error: 目标窗口已关闭"))
+    ).toBe('目标窗口已关闭')
+  })
+
   it('连续静止帧先放大步长重试，达到上限后判定到底', () => {
     const pacer = new AutoScrollPacer(4)
     const before = { outputHeight: H, frameCount: 1 }
@@ -83,7 +104,7 @@ describe('AutoScrollPacer', () => {
     expect(engine.appendFrame(documentFrame(offset))).toBe('added')
     for (let i = 0; i < 6; i++) {
       const before = snapshot(engine)
-      const result = engine.appendFrame(forwardFrame(offset, step), step)
+      const result = engine.appendFrame(forwardFrame(offset, step), step, null, 'forward')
       const after = snapshot(engine)
       const decision = pacer.observe({
         result,
@@ -121,7 +142,7 @@ describe('AutoScrollPacer', () => {
 
     pacer.reset()
     const beforeRecovery = snapshot(engine)
-    const recovered = engine.appendFrame(forwardFrame(0, H - 18), H - 18)
+    const recovered = engine.appendFrame(forwardFrame(0, H - 18), H - 18, null, 'forward')
     const decision = pacer.observe({
       result: recovered,
       before: beforeRecovery,
@@ -141,7 +162,8 @@ describe('AutoScrollPacer', () => {
         y < H - 24 ? (y % 24 < 8 ? 0xddeeff : 0xffffff) : 0x223344 + y
       ),
       48,
-      24
+      24,
+      'forward'
     )
     expect(result).toBe('added')
     expect(engine.lastScrollDelta).toBe(48)
@@ -158,7 +180,9 @@ describe('AutoScrollPacer', () => {
       makeFrame(W, H, (y) =>
         y < H - 24 ? (y % 24 < 8 ? 0xddeeff : 0xffffff) : 0x223344 + y
       ),
-      24
+      24,
+      null,
+      'forward'
     )
     expect(result).toBe('added')
     expect(engine.outputHeight).toBe(H + 24)

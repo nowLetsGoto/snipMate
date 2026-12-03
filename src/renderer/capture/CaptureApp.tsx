@@ -27,7 +27,8 @@ import { ScrollCapturePanel, type ScrollCaptureStatus } from './ScrollCapturePan
 import { SelectionOverlay } from './SelectionOverlay'
 import { scheduleCapturePresented } from './presentation-ack'
 import { ScrollStartGate } from './scroll-start-gate'
-import { AutoScrollPacer } from './auto-scroll-pacer'
+import { AutoScrollPacer, formatAutoScrollError } from './auto-scroll-pacer'
+import { resolveAutoScrollButtonLayout } from './scroll-control-layout'
 import {
   StitchEngine,
   cropFrameToRegion,
@@ -69,7 +70,6 @@ const AUTO_SCROLL_STEP_RATIO = 0.28
 const AUTO_SCROLL_MIN_STEP_DIP = 12
 const AUTO_SCROLL_MAX_STEP_DIP = 220
 const AUTO_SCROLL_BUTTON_WIDTH = 188
-const AUTO_SCROLL_BUTTON_HEIGHT = 36
 const DIRECT_TRANSLATE_PANEL_WIDTH = 320
 const DIRECT_TRANSLATE_PANEL_MIN_HEIGHT = 180
 const DIRECT_TRANSLATE_PANEL_MAX_HEIGHT = 720
@@ -184,7 +184,6 @@ function CaptureSession({
   const autoScrollPlanRef = useRef<AutoScrollPlan | null>(null)
   const autoScrollPacerRef = useRef(new AutoScrollPacer())
   const autoLoopRunningRef = useRef(false)
-  const preferredDeltaRef = useRef<number | null>(null)
   const [translate, setTranslate] = useState<{
     open: boolean
     loading: boolean
@@ -226,7 +225,6 @@ function CaptureSession({
         autoScrollGenerationRef.current += 1
         setAutoScrollActive(false)
       }
-      preferredDeltaRef.current = null
       autoScrollPacerRef.current.reset()
       setAutoScrollNotice(notice)
       if (status !== null) updateScrollStatus(status)
@@ -490,15 +488,12 @@ function CaptureSession({
     )
 
     // 自动滚动入口固定在选区底部中央；若与导出工具条同排，自动左移避让。
-    const autoBelow = selection.y + selection.height + 8
-    const autoTop =
-      autoBelow + AUTO_SCROLL_BUTTON_HEIGHT <= screenH - 8
-        ? autoBelow
-        : clamp(
-            selection.y + selection.height - AUTO_SCROLL_BUTTON_HEIGHT - 8,
-            8,
-            Math.max(8, screenH - AUTO_SCROLL_BUTTON_HEIGHT - 8)
-          )
+    // top 始终从绿色下边界往下算，屏幕贴底时只压缩高度，不回退到选区内。
+    const autoLayout = resolveAutoScrollButtonLayout(
+      selection.y + selection.height,
+      screenH
+    )
+    const autoTop = autoLayout.top
     const preferredAutoLeft = clamp(
       selection.x + selection.width / 2 - AUTO_SCROLL_BUTTON_WIDTH / 2,
       8,
@@ -506,7 +501,7 @@ function CaptureSession({
     )
     const overlapsToolbar =
       autoTop < toolbarTop + toolbarHeight &&
-      autoTop + AUTO_SCROLL_BUTTON_HEIGHT > toolbarTop &&
+      autoTop + autoLayout.height > toolbarTop &&
       preferredAutoLeft < toolbarLeft + SCROLL_TOOLBAR_WIDTH &&
       preferredAutoLeft + AUTO_SCROLL_BUTTON_WIDTH > toolbarLeft
     const autoLeft = overlapsToolbar
@@ -529,7 +524,7 @@ function CaptureSession({
         left: autoLeft,
         top: autoTop,
         width: AUTO_SCROLL_BUTTON_WIDTH,
-        height: AUTO_SCROLL_BUTTON_HEIGHT,
+        height: autoLayout.height,
         zIndex: 35
       } as React.CSSProperties,
       // 滚动算法必须比较真实屏幕内容；遮罩边框、状态徽标或预览控件不能进入任何帧。
@@ -619,20 +614,25 @@ function CaptureSession({
       region: Rect,
       generation: number,
       cropped: boolean,
-      preferredDelta: number | null
+      preferredDelta: number | null,
+      preferredDirection: 'forward' | 'reverse' | null
     ): Promise<AppendFrameResult | null> => {
       const imageData = cropped
         ? await decodeRegionFrame(dataURL, region.width, region.height)
         : await cropFrameToRegion(dataURL, region)
       if (scrollGenerationRef.current !== generation) return null
-      const effectiveDelta = preferredDelta ?? preferredDeltaRef.current
       // CGEvent 的滚轮步长在不同 macOS/Retina 缩放路径下可能表现为 DIP
       // 或物理像素；同时把两种步长交给拼接器，从实际帧中选出唯一可信位移。
       const alternateDelta =
         preferredDelta !== null && scaleFactor > 1
           ? Math.round(preferredDelta / scaleFactor)
           : null
-      const result = stitchRef.current.appendFrame(imageData, effectiveDelta, alternateDelta)
+      const result = stitchRef.current.appendFrame(
+        imageData,
+        preferredDelta,
+        alternateDelta,
+        preferredDirection
+      )
       if (result === 'added') syncStitchState()
       return result
     },
@@ -707,6 +707,7 @@ function CaptureSession({
             physicalRegionFor(readyRegion),
             generation,
             false,
+            null,
             null
           )
           if (result !== null) settleScrollStatus(result)
@@ -751,7 +752,11 @@ function CaptureSession({
    * force 仅供导出前使用：忽略导出锁，保证长图包含按下快捷键瞬间的画面。
    */
   const captureScrollFrame = useCallback(
-    (force = false, preferredDelta: number | null = null): Promise<ScrollCaptureOutcome> => {
+    (
+      force = false,
+      preferredDelta: number | null = null,
+      preferredDirection: 'forward' | 'reverse' | null = null
+    ): Promise<ScrollCaptureOutcome> => {
       const active = capturePromiseRef.current
       if (active) return active
       if (
@@ -781,7 +786,8 @@ function CaptureSession({
             regionPhysical,
             generation,
             frame.cropped,
-            preferredDelta
+            preferredDelta,
+            preferredDirection
           )
           if (result !== null) settleScrollStatus(result)
           return result
@@ -875,8 +881,7 @@ function CaptureSession({
         } catch (error) {
           if (stillActive()) {
             console.error('[scroll] 自动滚动失败：', error)
-            const message = error instanceof Error ? error.message : String(error)
-            finishAutoScroll(message || '自动滚动不可用', 'error')
+            finishAutoScroll(formatAutoScrollError(error) || '自动滚动不可用', 'error')
           }
           break
         }
@@ -887,9 +892,7 @@ function CaptureSession({
           outputHeight: stitchRef.current.outputHeight,
           frameCount: stitchRef.current.frameCount
         }
-        preferredDeltaRef.current = preferredDelta
-        const outcome = await captureScrollFrame(false, preferredDelta)
-        preferredDeltaRef.current = null
+        const outcome = await captureScrollFrame(false, preferredDelta, 'forward')
         if (!stillActive()) break
         const after = {
           outputHeight: stitchRef.current.outputHeight,
@@ -914,13 +917,11 @@ function CaptureSession({
         stepScale = decision.stepScale
         await sleep(AUTO_SCROLL_SETTLE_MS)
       }
-      preferredDeltaRef.current = null
     }
     void loop()
     return () => {
       cancelled = true
       autoLoopRunningRef.current = false
-      preferredDeltaRef.current = null
     }
   }, [
     autoScrollActive,
@@ -937,7 +938,6 @@ function CaptureSession({
       autoScrollRef.current = false
       autoScrollGenerationRef.current++
       autoLoopRunningRef.current = false
-      preferredDeltaRef.current = null
       scrollStartGateRef.current.clear()
       scrollGenerationRef.current++
       exportingRef.current = false

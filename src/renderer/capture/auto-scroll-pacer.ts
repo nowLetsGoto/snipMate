@@ -7,6 +7,15 @@ import type { AppendFrameResult } from './stitch'
 
 export type AutoScrollAction = 'advance' | 'retry' | 'pause' | 'complete'
 
+/** IPC 错误会带 Electron 的 invoke 前缀；权限错误要转成用户能执行的提示。 */
+export function formatAutoScrollError(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error)
+  if (/辅助功能|Accessibility|accessibility/i.test(raw)) {
+    return '自动滚动需要辅助功能权限：请在系统设置 → 隐私与安全性 → 辅助功能中勾选 SnipMate，授权后重启应用再试'
+  }
+  return raw.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '')
+}
+
 export interface AutoScrollSnapshot {
   outputHeight: number
   frameCount: number

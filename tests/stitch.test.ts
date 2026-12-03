@@ -112,6 +112,27 @@ function makeChatViewport(
   return { width, height, data, colorSpace: 'srgb' } as unknown as ImageData
 }
 
+/** 构造同时能向下、向上匹配的帧对，复现向上滚动被误判为向下的接缝。 */
+function makeDirectionAmbiguousPair(): {
+  prev: ImageData
+  next: ImageData
+  forwardDelta: number
+  reverseDelta: number
+} {
+  const height = 60
+  const a = Array.from({ length: 18 }, (_, i) => 0x100000 + i * 17)
+  const b = Array.from({ length: 30 }, (_, i) => 0x200000 + i * 13)
+  const c = Array.from({ length: 12 }, (_, i) => 0x300000 + i * 19)
+  const d = Array.from({ length: 12 }, (_, i) => 0x400000 + i * 23)
+  const prev = makeFrame(W, height, (y) =>
+    y < 18 ? a[y] : y < 30 ? c[y - 18] : b[y - 30]
+  )
+  const next = makeFrame(W, height, (y) =>
+    y < 30 ? b[y] : y < 42 ? d[y - 30] : a[y - 42]
+  )
+  return { prev, next, forwardDelta: 30, reverseDelta: 42 }
+}
+
 /** 两屏中消息模板一模一样，仅一个窄色条标识其消息序号，模拟重复聊天卡片。 */
 function makeRepeatedMessageViewport(scrollTop: number, height = 80): ImageData {
   const width = 64
@@ -557,6 +578,27 @@ describe('StitchEngine', () => {
     expect(e.outputHeight).toBe(height + delta)
     expect(e.appendFrame(makeCodeViewport(width, height, delta, 1))).toBe('added')
     expect(e.outputHeight).toBe(height + delta * 2)
+  })
+
+  it('向上滚动遇到同分正反候选时无方向证据不追加，有 reverse 证据才追加到顶部', () => {
+    const { prev, next, forwardDelta, reverseDelta } = makeDirectionAmbiguousPair()
+
+    expect(findScrollAlignment(prev, next, forwardDelta)?.direction).toBeUndefined()
+    const reverse = findScrollAlignment(prev, next, forwardDelta, null, 'reverse')
+    expect(reverse?.direction).toBe('reverse')
+    expect(reverse?.delta).toBe(reverseDelta)
+    const forward = findScrollAlignment(prev, next, forwardDelta, null, 'forward')
+    expect(forward?.direction).toBe('forward')
+    expect(forward?.delta).toBe(forwardDelta)
+
+    const e = new StitchEngine()
+    expect(e.appendFrame(prev)).toBe('added')
+    // 没有方向证据时宁可暂停，也不能把向上滚动重复追加到下方。
+    expect(e.appendFrame(next, forwardDelta, null, null)).toBe('no-overlap')
+    expect(e.outputHeight).toBe(60)
+    // 明确知道用户向上滚动后，才把新内容接到顶部。
+    expect(e.appendFrame(next, forwardDelta, null, 'reverse')).toBe('added')
+    expect(e.outputHeight).toBe(60 + reverseDelta)
   })
 
   it('带固定顶部和底部区域时双向滚动仍只保留各一份', () => {

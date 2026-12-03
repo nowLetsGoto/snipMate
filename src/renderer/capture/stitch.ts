@@ -439,7 +439,8 @@ export function findScrollAlignment(
   prev: ImageData,
   next: ImageData,
   preferredDelta: number | null = null,
-  alternateDelta: number | null = null
+  alternateDelta: number | null = null,
+  preferredDirection: 'forward' | 'reverse' | null = null
 ): ScrollAlignment | null {
   const preferredDeltas = normalizedPreferredDeltas(preferredDelta, alternateDelta)
   if (prev.width !== next.width) return null
@@ -474,6 +475,7 @@ export function findScrollAlignment(
     nextHashes,
     getProfiles,
     preferredDeltas,
+    preferredDirection,
     0,
     0
   )
@@ -487,6 +489,7 @@ export function findScrollAlignment(
     nextHashes,
     getProfiles,
     preferredDeltas,
+    preferredDirection,
     topFixedRows,
     bottomFixedRows
   )
@@ -506,6 +509,7 @@ function findScrollAlignmentWithFixedEdges(
   nextHashes: Uint32Array,
   getProfiles: () => ProfilePair,
   preferredDeltas: number[],
+  preferredDirection: 'forward' | 'reverse' | null,
   topFixedRows: number,
   bottomFixedRows: number
 ): ScrollAlignment | null {
@@ -548,15 +552,20 @@ function findScrollAlignmentWithFixedEdges(
   addStrictMatch(strictReverse, 'reverse')
   if (strictMatches.length === 1) return strictMatches[0]
   if (strictMatches.length > 1) {
-    // 完全重复的消息/卡片可能在 24、48、72px 等多个位置同分。
-    // 没有滚轮步长证据时绝不能猜一个位移并不可逆地写入长图。
+    // 完全重复的消息/卡片可能在 24、48、72px 等多个位置同分；同一组画面
+    // 也可能同时匹配“向下”和“向上”两个方向。没有滚轮方向证据时，
+    // 绝不能猜方向并把内容重复追加到另一侧。
+    if (preferredDirection === null) return null
+    const directional = strictMatches.filter((candidate) => candidate.direction === preferredDirection)
+    if (directional.length === 0) return null
     // Retina 下同时允许 DIP 与物理像素两种步长，但必须显著优于第二候选。
     if (preferredDeltas.length === 0) return null
-    const ranked = strictMatches.sort(
+    const ranked = directional.sort(
       (a, b) =>
         preferredRankScore(a.delta, preferredDeltas) -
         preferredRankScore(b.delta, preferredDeltas)
     )
+    if (ranked.length === 1) return ranked[0]
     const firstDistance = distanceToPreferred(ranked[0].delta, preferredDeltas)
     const secondDistance = distanceToPreferred(ranked[1].delta, preferredDeltas)
     const firstScore = preferredRankScore(ranked[0].delta, preferredDeltas)
@@ -592,6 +601,8 @@ function findScrollAlignmentWithFixedEdges(
     topFixedRows,
     bottomFixedRows
   )
+  if (preferredDirection === 'forward') return forward
+  if (preferredDirection === 'reverse') return reverse
   if (!reverse) return forward
   if (!forward) return reverse
   const forwardQuality = forward.score + (1 - forward.coverage) * 25
@@ -749,13 +760,15 @@ export class StitchEngine {
 
   /**
    * preferredDelta 来自自动滚轮的已知步长（物理像素），alternateDelta 为
-   * Retina 下可能的 DIP 步长。手动模式都传 null，由上一可信帧的位移作软先验；
-   * 重复内容存在多个候选时绝不凭空猜位移。
+   * Retina 下可能的 DIP 步长，preferredDirection 来自滚轮/自动滚动方向。
+   * 手动模式不传方向或步长；重复内容同时匹配正反方向时宁可暂停，
+   * 也不能猜一个方向把内容重复追加到另一侧。
    */
   appendFrame(
     frame: ImageData,
     preferredDelta: number | null = null,
-    alternateDelta: number | null = null
+    alternateDelta: number | null = null,
+    preferredDirection: 'forward' | 'reverse' | null = null
   ): AppendFrameResult {
     const last = this.lastCaptured
     if (!last) {
@@ -770,8 +783,9 @@ export class StitchEngine {
     const match = findScrollAlignment(
       last.data,
       frame,
-      preferredDelta ?? this.lastDelta,
-      alternateDelta
+      preferredDelta,
+      alternateDelta,
+      preferredDirection
     )
     if (!match) return 'no-overlap'
     if (match.delta === 0) {
