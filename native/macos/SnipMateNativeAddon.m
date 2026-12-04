@@ -9,6 +9,7 @@
 #include <string.h>
 #include <math.h>
 #include <stdatomic.h>
+#include <unistd.h>
 
 static napi_value undefinedValue(napi_env env) {
   napi_value value;
@@ -773,6 +774,63 @@ static napi_value getScrollDirection(napi_env env, napi_callback_info info) {
 }
 
 /*
+ * 按全局屏幕点找真正的滚动目标 PID。渲染层的窗口列表会过滤近全屏窗口，
+ * 主进程必须按实际点击点再查一次 CoreGraphics，避免自动滚轮退回 HID 后被遮罩吞掉。
+ */
+static int32_t scrollTargetPidAtPoint(double x, double y) {
+  CGPoint point = CGPointMake(x, y);
+  CFArrayRef raw = CGWindowListCopyWindowInfo(
+      kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+      kCGNullWindowID);
+  if (raw == NULL) return 0;
+
+  NSArray *windows = CFBridgingRelease(raw);
+  int32_t bestPid = 0;
+  double bestArea = DBL_MAX;
+  const int32_t selfPid = (int32_t)getpid();
+
+  for (NSDictionary *window in windows) {
+    NSNumber *layer = window[(id)kCGWindowLayer];
+    NSNumber *alpha = window[(id)kCGWindowAlpha];
+    if (layer.integerValue != 0 || alpha.doubleValue <= 0) continue;
+
+    NSNumber *pidNumber = window[(id)kCGWindowOwnerPID];
+    int32_t pid = pidNumber.intValue;
+    if (pid <= 0 || pid == selfPid) continue;
+
+    NSDictionary *bounds = window[(id)kCGWindowBounds];
+    CGRect rect = CGRectZero;
+    if (bounds == nil ||
+        !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bounds, &rect) ||
+        !CGRectContainsPoint(rect, point)) {
+      continue;
+    }
+    const double area = rect.size.width * rect.size.height;
+    if (area < bestArea) {
+      bestArea = area;
+      bestPid = pid;
+    }
+  }
+  return bestPid;
+}
+
+static napi_value getScrollTargetPid(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value argv[2];
+  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  double x = 0;
+  double y = 0;
+  if (argc != 2 ||
+      napi_get_value_double(env, argv[0], &x) != napi_ok ||
+      napi_get_value_double(env, argv[1], &y) != napi_ok ||
+      !isfinite(x) || !isfinite(y)) {
+    napi_throw_type_error(env, NULL, "invalid scroll target point");
+    return undefinedValue(env);
+  }
+  return numberValue(env, (double)scrollTargetPidAtPoint(x, y));
+}
+
+/*
  * CGEvent 使用以主显示器左上角为原点的全局显示器逻辑坐标（DIP），
  * 与 Electron screen 的显示器 bounds 坐标一致；仅投递滚轮，不改变鼠标位置或焦点。
  */
@@ -816,7 +874,10 @@ static napi_value sendScrollAt(napi_env env, napi_callback_info info) {
   if (!AXIsProcessTrusted()) {
     NSDictionary *options = @{ (__bridge id)kAXTrustedCheckOptionPrompt: @YES };
     if (!AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options)) {
-      napi_throw_error(env, NULL, "需要在系统设置中授予辅助功能权限后重试滚动截图");
+      napi_throw_error(
+          env,
+          NULL,
+          "辅助功能授权记录与当前签名或版本不匹配，请删除旧的 SnipMate 条目并重新添加当前应用后重启");
       return undefinedValue(env);
     }
   }
@@ -854,9 +915,10 @@ static napi_value init(napi_env env, napi_value exports) {
     { "sendScrollAt", NULL, sendScrollAt, NULL, NULL, NULL, napi_default, NULL },
     { "startScrollMonitor", NULL, startScrollMonitor, NULL, NULL, NULL, napi_default, NULL },
     { "stopScrollMonitor", NULL, stopScrollMonitor, NULL, NULL, NULL, napi_default, NULL },
-    { "getScrollDirection", NULL, getScrollDirection, NULL, NULL, NULL, napi_default, NULL }
+    { "getScrollDirection", NULL, getScrollDirection, NULL, NULL, NULL, napi_default, NULL },
+    { "getScrollTargetPid", NULL, getScrollTargetPid, NULL, NULL, NULL, napi_default, NULL }
   };
-  napi_define_properties(env, exports, 11, properties);
+  napi_define_properties(env, exports, 12, properties);
   return exports;
 }
 

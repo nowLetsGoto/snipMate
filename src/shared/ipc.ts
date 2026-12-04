@@ -93,6 +93,8 @@ export const IPC = {
   AppPermissionStatus: 'app:permission-status',
   /** R→M send：跳转系统隐私设置 */
   AppOpenScreenPrivacy: 'app:open-screen-privacy',
+  /** R→M send：跳转 macOS 辅助功能设置，重新添加当前签名版本。 */
+  AppOpenAccessibilityPrivacy: 'app:open-accessibility-privacy',
   /** R→M invoke：打开设置窗口（如翻译密钥未配置时引导） */
   AppOpenSettings: 'app:open-settings',
 
@@ -249,8 +251,8 @@ export interface SnipAPI {
     pixels: number,
     targetPid?: number
   ): Promise<void>
-  /** 获取最近一次真实滚轮方向与序号，供手动向上/向下拼接消歧。 */
-  getScrollDirection(): Promise<CaptureScrollDirectionResult>
+  /** 获取最近一次真实滚轮方向与序号；reset=true 时新建滚动会话并重置序号。 */
+  getScrollDirection(reset?: boolean): Promise<CaptureScrollDirectionResult>
   cancelCapture(): void
   onCaptureInit(cb: (d: CaptureInitData) => void): () => void
   /** React 已提交当前 init-data，且随后已跨过两个 requestAnimationFrame。 */
@@ -290,6 +292,7 @@ export interface SnipAPI {
   // 权限
   getPermissionStatus(): Promise<PermissionStatusResult>
   openScreenPrivacy(): void
+  openAccessibilityPrivacy(): void
   /** 打开设置窗口 */
   openSettings(): void
 

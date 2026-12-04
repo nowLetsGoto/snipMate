@@ -33,6 +33,7 @@ import type {
 import type { CaptureService } from './capture'
 import {
   getMacScrollDirection,
+  getMacScrollTargetPid,
   sendMacScrollAt,
   startMacScrollMonitor,
   stopMacScrollMonitor
@@ -269,13 +270,27 @@ export class IpcRouter {
       }
 
       // Electron screen.bounds 与 CGEventSetLocation 均为全局显示器逻辑坐标（DIP）。
-      // 有 PID 时定向投递给目标应用，避免全屏遮罩吞掉滚轮；无 PID 时由原生层回退 HID。
-      sendMacScrollAt(display.bounds.x + x, display.bounds.y + y, pixels, targetPid)
+      // 渲染层窗口列表会过滤近全屏窗口；这里再按真实屏幕点定位一次 PID，
+      // 确保滚轮进入 WPS 等目标应用，而不是被全屏遮罩吞掉。
+      const globalX = display.bounds.x + x
+      const globalY = display.bounds.y + y
+      const nativePid = getMacScrollTargetPid(globalX, globalY)
+      const resolvedPid = nativePid !== null && nativePid > 0 ? nativePid : targetPid
+      sendMacScrollAt(globalX, globalY, pixels, resolvedPid)
     })
 
-    ipcMain.handle(IPC.CaptureScrollDirection, (): CaptureScrollDirectionResult => {
-      return getMacScrollDirection()
-    })
+    ipcMain.handle(
+      IPC.CaptureScrollDirection,
+      (_e, reset?: boolean): CaptureScrollDirectionResult => {
+        // 工具栏进入滚动截图不会走 CaptureStart(mode='scroll')，
+        // 因此首次查询必须能显式启动/重置监听，否则向上滚动没有方向证据。
+        if (reset === true) {
+          stopMacScrollMonitor()
+          startMacScrollMonitor()
+        }
+        return getMacScrollDirection()
+      }
+    )
 
     // 窗池化：取消只 hide 不 destroy，下次 F1 直接复用（秒开的关键）
     ipcMain.on(IPC.CaptureCancel, () => {
@@ -445,6 +460,14 @@ export class IpcRouter {
       if (process.platform === 'darwin') {
         void shell.openExternal(
           'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'
+        )
+      }
+    })
+
+    ipcMain.on(IPC.AppOpenAccessibilityPrivacy, () => {
+      if (process.platform === 'darwin') {
+        void shell.openExternal(
+          'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility'
         )
       }
     })

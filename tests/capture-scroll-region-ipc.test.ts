@@ -21,7 +21,8 @@ const ipcMocks = vi.hoisted(() => ({
   sendScrollAt: vi.fn(),
   startScrollMonitor: vi.fn(),
   stopScrollMonitor: vi.fn(),
-  getScrollDirection: vi.fn()
+  getScrollDirection: vi.fn(),
+  getScrollTargetPid: vi.fn()
 }))
 
 vi.mock('electron', () => ({
@@ -45,7 +46,8 @@ vi.mock('../src/main/native-helper', () => ({
   sendMacScrollAt: ipcMocks.sendScrollAt,
   startMacScrollMonitor: ipcMocks.startScrollMonitor,
   stopMacScrollMonitor: ipcMocks.stopScrollMonitor,
-  getMacScrollDirection: ipcMocks.getScrollDirection
+  getMacScrollDirection: ipcMocks.getScrollDirection,
+  getMacScrollTargetPid: ipcMocks.getScrollTargetPid
 }))
 
 const DISPLAY = {
@@ -180,6 +182,7 @@ describe('自动滚轮目标与方向 IPC', () => {
     ipcMocks.startScrollMonitor.mockReset().mockReturnValue(true)
     ipcMocks.stopScrollMonitor.mockReset()
     ipcMocks.getScrollDirection.mockReset().mockReturnValue({ direction: 'reverse', sequence: 7 })
+    ipcMocks.getScrollTargetPid.mockReset().mockReturnValue(0)
   })
 
   it('CaptureScrollAt 把 targetPid 与显示器内 DIP 坐标传给原生层', () => {
@@ -197,6 +200,18 @@ describe('自动滚轮目标与方向 IPC', () => {
       targetPid: 123
     })
     expect(ipcMocks.sendScrollAt).toHaveBeenCalledWith(10, 20, 30, 123)
+  })
+
+  it('主进程按全局屏幕点解析目标 PID，并优先于渲染层提示', () => {
+    createRouter()
+    ipcMocks.getScrollTargetPid.mockReturnValue(77)
+    const handler = ipcMocks.handlers.get(IPC.CaptureScrollAt)
+    handler!(
+      { sender: {} },
+      { displayId: 1, capturedAt: 42, x: 10, y: 20, pixels: 30, targetPid: 123 }
+    )
+    expect(ipcMocks.getScrollTargetPid).toHaveBeenCalledWith(10, 20)
+    expect(ipcMocks.sendScrollAt).toHaveBeenCalledWith(10, 20, 30, 77)
   })
 
   it.each([0, -1, 1.5, Number.NaN])('拒绝非法 targetPid=%s', (targetPid) => {
@@ -232,6 +247,15 @@ describe('自动滚轮目标与方向 IPC', () => {
     expect(handler).toBeDefined()
     expect(handler!()).toEqual({ direction: 'reverse', sequence: 7 })
   })
+
+  it('CaptureScrollDirection(reset=true) 重建只读滚轮监听', () => {
+    createRouter()
+    const handler = ipcMocks.handlers.get(IPC.CaptureScrollDirection)
+    expect(handler).toBeDefined()
+    expect(handler!(undefined, true)).toEqual({ direction: 'reverse', sequence: 7 })
+    expect(ipcMocks.stopScrollMonitor).toHaveBeenCalled()
+    expect(ipcMocks.startScrollMonitor).toHaveBeenCalled()
+  })
 })
 
 describe('CaptureScrollRegion IPC 边界', () => {
@@ -243,6 +267,7 @@ describe('CaptureScrollRegion IPC 边界', () => {
     ipcMocks.startScrollMonitor.mockReset().mockReturnValue(true)
     ipcMocks.stopScrollMonitor.mockReset()
     ipcMocks.getScrollDirection.mockReset().mockReturnValue({ direction: 'reverse', sequence: 7 })
+    ipcMocks.getScrollTargetPid.mockReset().mockReturnValue(0)
   })
 
   // ---------- 会话 / 载荷守卫 ----------

@@ -11,7 +11,7 @@ export type AutoScrollAction = 'advance' | 'retry' | 'pause' | 'complete'
 export function formatAutoScrollError(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error)
   if (/辅助功能|Accessibility|accessibility/i.test(raw)) {
-    return '自动滚动需要辅助功能权限：请在系统设置 → 隐私与安全性 → 辅助功能中勾选 SnipMate，授权后重启应用再试'
+    return '辅助功能授权记录与当前签名/版本不匹配：请在系统设置 → 隐私与安全性 → 辅助功能中删除旧的 SnipMate 条目，重新添加 /Applications/SnipMate.app，然后重启应用再试'
   }
   return raw.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '')
 }

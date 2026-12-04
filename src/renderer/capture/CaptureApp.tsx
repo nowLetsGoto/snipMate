@@ -694,6 +694,9 @@ function CaptureSession({
       scrollDirectionSequenceRef.current = 0
       scrollDirectionHintRef.current = null
       scrollDirectionHintAtRef.current = 0
+      // 工具栏进入滚动截图不会触发 CaptureStart(mode='scroll')，
+      // 这里显式让主进程重建只读滚轮监听，保证向上滚动有 reverse 证据。
+      void window.snip.getScrollDirection(true).catch(() => {})
       const generation = ++scrollGenerationRef.current
       stitchRef.current.reset()
       capturePromiseRef.current = null
@@ -1318,12 +1321,21 @@ function CaptureSession({
       {/* 自动滚动的到底/权限/错误提示；暂停已有更醒目的红色提示，避免重复堆叠。 */}
       {phase === 'scroll' && autoScrollNotice && scrollStatus !== 'paused' && (
         <div
-          className={`pointer-events-none absolute left-1/2 top-8 -translate-x-1/2 max-w-[80vw] rounded-card px-4 py-2 text-center text-sm text-white shadow-soft ${
-            scrollStatus === 'error' ? 'bg-danger' : 'bg-ink/80'
+          className={`absolute left-1/2 top-8 flex max-w-[80vw] -translate-x-1/2 items-center gap-3 rounded-card px-4 py-2 text-center text-sm text-white shadow-soft ${
+            scrollStatus === 'error' ? 'pointer-events-auto bg-danger' : 'pointer-events-none bg-ink/80'
           }`}
           style={{ zIndex: 36 }}
         >
-          {autoScrollNotice}
+          <span>{autoScrollNotice}</span>
+          {scrollStatus === 'error' && /辅助功能/.test(autoScrollNotice) && (
+            <button
+              type="button"
+              className="shrink-0 rounded bg-white/20 px-2 py-1 text-xs font-medium hover:bg-white/30"
+              onClick={() => window.snip.openAccessibilityPrivacy()}
+            >
+              打开系统设置
+            </button>
+          )}
         </div>
       )}
 

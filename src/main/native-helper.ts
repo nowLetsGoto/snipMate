@@ -38,6 +38,8 @@ interface MacNativeAddon {
   startScrollMonitor?: () => boolean
   stopScrollMonitor?: () => void
   getScrollDirection?: () => CaptureScrollDirectionResult
+  /** 按全局 DIP 点查找最上层应用 PID；返回 0 表示没有可用窗口。 */
+  getScrollTargetPid?: (x: number, y: number) => number
 }
 
 let resolvedAddon: MacNativeAddon | null | undefined
@@ -98,6 +100,18 @@ export function stopMacScrollMonitor(): void {
     loadMacNativeAddon()?.stopScrollMonitor?.()
   } catch {
     // 会话结束/应用退出时，清理监听失败不应阻断关闭流程。
+  }
+}
+
+/** 在主进程按真实屏幕点定位滚轮目标，避免渲染层窗口列表过滤近全屏窗口。 */
+export function getMacScrollTargetPid(x: number, y: number): number | null {
+  const resolve = loadMacNativeAddon()?.getScrollTargetPid
+  if (typeof resolve !== 'function') return null
+  try {
+    const pid = resolve(x, y)
+    return Number.isSafeInteger(pid) && pid > 0 ? pid : null
+  } catch {
+    return null
   }
 }
 

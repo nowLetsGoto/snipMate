@@ -58,8 +58,8 @@ const api: SnipAPI = {
   ): Promise<void> {
     return ipcRenderer.invoke(IPC.CaptureScrollAt, { displayId, capturedAt, x, y, pixels, targetPid })
   },
-  getScrollDirection(): Promise<CaptureScrollDirectionResult> {
-    return ipcRenderer.invoke(IPC.CaptureScrollDirection)
+  getScrollDirection(reset = false): Promise<CaptureScrollDirectionResult> {
+    return ipcRenderer.invoke(IPC.CaptureScrollDirection, reset)
   },
   cancelCapture(): void {
     ipcRenderer.send(IPC.CaptureCancel)
@@ -145,6 +145,9 @@ const api: SnipAPI = {
   },
   openScreenPrivacy(): void {
     ipcRenderer.send(IPC.AppOpenScreenPrivacy)
+  },
+  openAccessibilityPrivacy(): void {
+    ipcRenderer.send(IPC.AppOpenAccessibilityPrivacy)
   },
   openSettings(): void {
     ipcRenderer.send(IPC.AppOpenSettings)
