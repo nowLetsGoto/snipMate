@@ -29,6 +29,8 @@ export const IPC = {
   CaptureScrollRegion: 'capture:scroll-region',
   /** R→M invoke：向当前截图选区内的显示器位置提交向下滚轮事件 */
   CaptureScrollAt: 'capture:scroll-at',
+  /** R→M invoke：读取全局真实滚轮方向，供向上/向下拼接消歧 */
+  CaptureScrollDirection: 'capture:scroll-direction',
   /** R→M send：关闭所有遮罩窗 */
   CaptureCancel: 'capture:cancel',
   /** M→R send：会话已结束，常驻遮罩渲染器应释放上一张大图/Canvas */
@@ -137,6 +139,15 @@ export interface CaptureScrollAtPayload {
   y: number
   /** 向下滚动的像素步长，范围 1..1200。 */
   pixels: number
+  /** 选区所属应用 PID；提供时用 CGEventPostToPid 定向投递，避免遮罩截获。 */
+  targetPid?: number
+}
+
+export interface CaptureScrollDirectionResult {
+  /** 最近一次真实滚轮方向：forward=向下、reverse=向上、null=没有方向证据。 */
+  direction: 'forward' | 'reverse' | null
+  /** 每次真实滚轮递增；用于识别新事件而不是复用旧方向。 */
+  sequence: number
 }
 
 export interface CaptureHotkeyPayload {
@@ -230,7 +241,16 @@ export interface SnipAPI {
   /** regionPhysical 相对显示器、以物理像素计；cropped=false 时返回全屏供渲染层裁剪。 */
   grabScrollRegion(displayId: number, capturedAt: number, regionPhysical: Rect): Promise<CaptureScrollRegionResult>
   /** 在选区内的显示器相对 DIP 点向下滚动；缺少 macOS 辅助功能权限时拒绝。 */
-  scrollCaptureAt(displayId: number, capturedAt: number, x: number, y: number, pixels: number): Promise<void>
+  scrollCaptureAt(
+    displayId: number,
+    capturedAt: number,
+    x: number,
+    y: number,
+    pixels: number,
+    targetPid?: number
+  ): Promise<void>
+  /** 获取最近一次真实滚轮方向与序号，供手动向上/向下拼接消歧。 */
+  getScrollDirection(): Promise<CaptureScrollDirectionResult>
   cancelCapture(): void
   onCaptureInit(cb: (d: CaptureInitData) => void): () => void
   /** React 已提交当前 init-data，且随后已跨过两个 requestAnimationFrame。 */

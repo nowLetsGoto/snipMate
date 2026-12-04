@@ -2,7 +2,7 @@
  * 选区几何纯函数（无 DOM 依赖，便于单测）。
  * 坐标为窗口内 DIP。
  */
-import type { Point, Rect } from '@shared/types'
+import type { Point, Rect, WindowRect } from '@shared/types'
 import { MIN_SELECTION_SIZE } from '@shared/constants'
 
 /** 8 向调整手柄方向 */
@@ -82,6 +82,24 @@ export function defaultSelection(
 /** 点是否落在矩形内（含边界） */
 export function containsPoint(r: Rect, p: Point): boolean {
   return p.x >= r.x && p.x <= r.x + r.width && p.y >= r.y && p.y <= r.y + r.height
+}
+
+/**
+ * 找到选区中心所属的应用 PID。优先面积最小的命中窗口，避免把滚轮
+ * 误投给全屏背景窗口；没有原生窗口元数据时返回 null，让后端走 HID 回退。
+ */
+export function findScrollTargetPid(center: Point, windows: WindowRect[]): number | null {
+  const candidates = windows.filter(
+    (window) =>
+      containsPoint(window, center) &&
+      typeof window.pid === 'number' &&
+      Number.isSafeInteger(window.pid) &&
+      window.pid > 0
+  )
+  candidates.sort(
+    (a, b) => a.width * a.height - b.width * b.height
+  )
+  return candidates[0]?.pid ?? null
 }
 
 /** 多矩形并集包围盒；空数组返回 null */

@@ -3,7 +3,7 @@
  * 本文件不得 import electron 或 node:*，保证 vitest node 环境可直接单测。
  * 坐标约定：RawWindow 为脚本原生坐标；normalizeToDisplay 输出 display-relative DIP。
  */
-import type { Rect } from '../shared/types'
+import type { Rect, WindowRect } from '../shared/types'
 import {
   WINDOW_DETECT_MAX_COVERAGE,
   WINDOW_DETECT_MIN_SIZE
@@ -13,6 +13,10 @@ import {
 export interface RawWindow {
   /** 应用 / 进程名，用于排除自身窗口 */
   app: string
+  /** 原生窗口所属进程；自动滚轮可据此定向投递，旧脚本来源没有该字段。 */
+  pid?: number
+  /** CoreGraphics 窗口 ID；用于诊断/去重，旧脚本来源没有该字段。 */
+  windowId?: number
   x: number
   y: number
   w: number
@@ -60,6 +64,8 @@ export function parseDetectorOutput(stdout: string): RawWindow[] {
     if (!isFiniteNum(w.x) || !isFiniteNum(w.y) || !isFiniteNum(w.w) || !isFiniteNum(w.h)) continue
     out.push({
       app: typeof w.app === 'string' ? w.app : '',
+      ...(isFiniteNum(w.pid) ? { pid: w.pid } : {}),
+      ...(isFiniteNum(w.windowId) ? { windowId: w.windowId } : {}),
       x: w.x,
       y: w.y,
       w: w.w,
@@ -122,6 +128,8 @@ export function resolveCoordSpace(
 export function scaleWindows(raw: RawWindow[], factor: number): RawWindow[] {
   return raw.map((r) => ({
     app: r.app,
+    ...(r.pid === undefined ? {} : { pid: r.pid }),
+    ...(r.windowId === undefined ? {} : { windowId: r.windowId }),
     x: r.x * factor,
     y: r.y * factor,
     w: r.w * factor,
@@ -150,13 +158,13 @@ export function normalizeToDisplay(
   globalDip: RawWindow[],
   displayBounds: Rect,
   opts?: NormalizeOptions
-): Rect[] {
+): WindowRect[] {
   const minSize = opts?.minSize ?? WINDOW_DETECT_MIN_SIZE
   const maxCoverage = opts?.maxCoverage ?? WINDOW_DETECT_MAX_COVERAGE
   const exclude = new Set((opts?.excludeApps ?? []).map(normName))
   const dispArea = displayBounds.width * displayBounds.height
   const seen = new Set<string>()
-  const out: Rect[] = []
+  const out: WindowRect[] = []
 
   for (const r of globalDip) {
     if (exclude.has(normName(r.app))) continue
@@ -169,11 +177,13 @@ export function normalizeToDisplay(
     const ih = Math.min(r.y + r.h, displayBounds.y + displayBounds.height) - iy
     if (iw <= 0 || ih <= 0) continue
     // 平移到 display-relative
-    const rel: Rect = {
+    const rel: WindowRect = {
       x: Math.round(ix - displayBounds.x),
       y: Math.round(iy - displayBounds.y),
       width: Math.round(iw),
-      height: Math.round(ih)
+      height: Math.round(ih),
+      ...(r.pid === undefined ? {} : { pid: r.pid }),
+      ...(r.windowId === undefined ? {} : { windowId: r.windowId })
     }
     if (rel.width < minSize || rel.height < minSize) continue
     if (dispArea > 0 && (rel.width * rel.height) / dispArea >= maxCoverage) continue

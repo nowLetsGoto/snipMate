@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <stdatomic.h>
 
 static napi_value undefinedValue(napi_env env) {
   napi_value value;
@@ -288,6 +289,8 @@ static napi_value listWindows(napi_env env, napi_callback_info info) {
     napi_value item;
     napi_create_object(env, &item);
     setProperty(env, item, "app", stringValue(env, window[(id)kCGWindowOwnerName]));
+    setProperty(env, item, "pid", numberValue(env, [window[(id)kCGWindowOwnerPID] doubleValue]));
+    setProperty(env, item, "windowId", numberValue(env, [window[(id)kCGWindowNumber] doubleValue]));
     setProperty(env, item, "x", numberValue(env, rect.origin.x));
     setProperty(env, item, "y", numberValue(env, rect.origin.y));
     setProperty(env, item, "w", numberValue(env, rect.size.width));
@@ -663,17 +666,125 @@ static napi_value captureRegionBelowWindowAsync(napi_env env, napi_callback_info
 }
 
 /*
+ * 只读全局滚轮监听：记录方向与序号，供渲染层把真实向上/向下滚动传给拼接器。
+ * 监听不拦截、不修改事件；被系统超时禁用时自动恢复。
+ */
+static CFMachPortRef scrollEventTap = NULL;
+static CFRunLoopSourceRef scrollEventSource = NULL;
+static atomic_int lastScrollDirection = 0;
+static atomic_ullong scrollSequence = 0;
+
+static CGEventRef scrollTapCallback(
+    CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *userInfo) {
+  (void)proxy;
+  (void)userInfo;
+  if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+    if (scrollEventTap != NULL) CGEventTapEnable(scrollEventTap, true);
+    return event;
+  }
+  if (type == kCGEventScrollWheel) {
+    int64_t delta = CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis1);
+    if (delta == 0) {
+      const double precise = CGEventGetDoubleValueField(event, kCGScrollWheelEventFixedPtDeltaAxis1);
+      if (precise > 0) delta = 1;
+      else if (precise < 0) delta = -1;
+    }
+    if (delta != 0) {
+      // Quartz 约定：delta > 0 为向上（内容下移），delta < 0 为向下（内容上移）。
+      atomic_store(&lastScrollDirection, delta > 0 ? -1 : 1);
+      atomic_fetch_add(&scrollSequence, 1);
+    }
+  }
+  return event;
+}
+
+static napi_value startScrollMonitor(napi_env env, napi_callback_info info) {
+  (void)info;
+  if (scrollEventTap != NULL) {
+    napi_value yes;
+    napi_get_boolean(env, true, &yes);
+    return yes;
+  }
+  if (!AXIsProcessTrusted()) {
+    napi_value no;
+    napi_get_boolean(env, false, &no);
+    return no;
+  }
+
+  scrollEventTap = CGEventTapCreate(
+      kCGSessionEventTap,
+      kCGHeadInsertEventTap,
+      kCGEventTapOptionListenOnly,
+      CGEventMaskBit(kCGEventScrollWheel),
+      scrollTapCallback,
+      NULL);
+  if (scrollEventTap == NULL) {
+    napi_value no;
+    napi_get_boolean(env, false, &no);
+    return no;
+  }
+  scrollEventSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, scrollEventTap, 0);
+  if (scrollEventSource == NULL) {
+    CFRelease(scrollEventTap);
+    scrollEventTap = NULL;
+    napi_value no;
+    napi_get_boolean(env, false, &no);
+    return no;
+  }
+  CFRunLoopAddSource(CFRunLoopGetCurrent(), scrollEventSource, kCFRunLoopCommonModes);
+  CGEventTapEnable(scrollEventTap, true);
+  atomic_store(&lastScrollDirection, 0);
+  atomic_store(&scrollSequence, 0);
+
+  napi_value yes;
+  napi_get_boolean(env, true, &yes);
+  return yes;
+}
+
+static napi_value stopScrollMonitor(napi_env env, napi_callback_info info) {
+  (void)info;
+  if (scrollEventTap != NULL) {
+    CGEventTapEnable(scrollEventTap, false);
+    if (scrollEventSource != NULL) {
+      CFRunLoopRemoveSource(CFRunLoopGetCurrent(), scrollEventSource, kCFRunLoopCommonModes);
+      CFRelease(scrollEventSource);
+      scrollEventSource = NULL;
+    }
+    CFRelease(scrollEventTap);
+    scrollEventTap = NULL;
+  }
+  atomic_store(&lastScrollDirection, 0);
+  atomic_store(&scrollSequence, 0);
+  return undefinedValue(env);
+}
+
+static napi_value getScrollDirection(napi_env env, napi_callback_info info) {
+  (void)info;
+  napi_value result;
+  napi_create_object(env, &result);
+  const int direction = atomic_load(&lastScrollDirection);
+  napi_value directionValue;
+  if (direction > 0) directionValue = stringValue(env, @"forward");
+  else if (direction < 0) directionValue = stringValue(env, @"reverse");
+  else napi_get_null(env, &directionValue);
+  setProperty(env, result, "direction", directionValue);
+  setProperty(env, result, "sequence", numberValue(env, (double)atomic_load(&scrollSequence)));
+  return result;
+}
+
+/*
  * CGEvent 使用以主显示器左上角为原点的全局显示器逻辑坐标（DIP），
  * 与 Electron screen 的显示器 bounds 坐标一致；仅投递滚轮，不改变鼠标位置或焦点。
  */
 static napi_value sendScrollAt(napi_env env, napi_callback_info info) {
-  size_t argc = 3;
-  napi_value argv[3];
+  size_t argc = 4;
+  napi_value argv[4];
   napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
   double x = 0;
   double y = 0;
   double pixels = 0;
-  if (argc != 3 ||
+  int32_t targetPid = 0;
+  if (argc < 3 || argc > 4 ||
       napi_get_value_double(env, argv[0], &x) != napi_ok ||
       napi_get_value_double(env, argv[1], &y) != napi_ok ||
       napi_get_value_double(env, argv[2], &pixels) != napi_ok ||
@@ -681,6 +792,16 @@ static napi_value sendScrollAt(napi_env env, napi_callback_info info) {
       pixels < 1 || pixels > 1200) {
     napi_throw_type_error(env, NULL, "invalid scroll position or pixels (1..1200)");
     return undefinedValue(env);
+  }
+  if (argc == 4) {
+    napi_valuetype pidType;
+    if (napi_typeof(env, argv[3], &pidType) == napi_ok &&
+        pidType != napi_undefined && pidType != napi_null) {
+      if (napi_get_value_int32(env, argv[3], &targetPid) != napi_ok || targetPid <= 0) {
+        napi_throw_type_error(env, NULL, "invalid target process id");
+        return undefinedValue(env);
+      }
+    }
   }
 
   CGPoint point = CGPointMake(x, y);
@@ -707,7 +828,12 @@ static napi_value sendScrollAt(napi_env env, napi_callback_info info) {
     return undefinedValue(env);
   }
   CGEventSetLocation(scroll, point);
-  CGEventPost(kCGHIDEventTap, scroll);
+  if (targetPid > 0) {
+    // 全屏截图遮罩在最上层；直接投递到目标应用，避免滚轮被遮罩或前台应用吞掉。
+    CGEventPostToPid((pid_t)targetPid, scroll);
+  } else {
+    CGEventPost(kCGHIDEventTap, scroll);
+  }
   CFRelease(scroll);
 
   // CGEventPost 不报告目标窗口是否消费事件；上层从下一帧判断真实位移。
@@ -725,9 +851,12 @@ static napi_value init(napi_env env, napi_value exports) {
     { "captureDisplayBelowWindowAsync", NULL, captureDisplayBelowWindowAsync, NULL, NULL, NULL, napi_default, NULL },
     { "captureRegionBelowWindowAsync", NULL, captureRegionBelowWindowAsync, NULL, NULL, NULL, napi_default, NULL },
     { "recognizeTextAsync", NULL, recognizeTextAsync, NULL, NULL, NULL, napi_default, NULL },
-    { "sendScrollAt", NULL, sendScrollAt, NULL, NULL, NULL, napi_default, NULL }
+    { "sendScrollAt", NULL, sendScrollAt, NULL, NULL, NULL, napi_default, NULL },
+    { "startScrollMonitor", NULL, startScrollMonitor, NULL, NULL, NULL, napi_default, NULL },
+    { "stopScrollMonitor", NULL, stopScrollMonitor, NULL, NULL, NULL, napi_default, NULL },
+    { "getScrollDirection", NULL, getScrollDirection, NULL, NULL, NULL, napi_default, NULL }
   };
-  napi_define_properties(env, exports, 8, properties);
+  napi_define_properties(env, exports, 11, properties);
   return exports;
 }
 

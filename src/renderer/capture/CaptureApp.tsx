@@ -35,7 +35,7 @@ import {
   decodeRegionFrame,
   type AppendFrameResult
 } from './stitch'
-import { selectionForPoint } from './selection-utils'
+import { findScrollTargetPid, selectionForPoint } from './selection-utils'
 import { screenRectOf, selectionForCursor } from './cursor-utils'
 import { useTranslationDirection } from '../translation-direction'
 
@@ -51,6 +51,8 @@ interface AutoScrollPlan {
   pixels: number
   /** 该步长对应的物理像素位移，作为拼接的硬先验。 */
   preferredDelta: number
+  /** 选区所属应用 PID；没有窗口元数据时为 null，由原生层走 HID 回退。 */
+  targetPid: number | null
 }
 
 // 工具条包含滚动截图 + 直接翻译两个出口；定位时预留完整宽度，避免新按钮
@@ -67,6 +69,7 @@ const SCROLL_TOOLBAR_HEIGHT = 44
 const SCROLL_UI_GAP = 12
 const AUTO_SCROLL_SETTLE_MS = 140
 const AUTO_SCROLL_STEP_RATIO = 0.28
+const SCROLL_DIRECTION_HINT_TTL_MS = 1500
 const AUTO_SCROLL_MIN_STEP_DIP = 12
 const AUTO_SCROLL_MAX_STEP_DIP = 220
 const AUTO_SCROLL_BUTTON_WIDTH = 188
@@ -184,6 +187,9 @@ function CaptureSession({
   const autoScrollPlanRef = useRef<AutoScrollPlan | null>(null)
   const autoScrollPacerRef = useRef(new AutoScrollPacer())
   const autoLoopRunningRef = useRef(false)
+  const scrollDirectionSequenceRef = useRef(0)
+  const scrollDirectionHintRef = useRef<'forward' | 'reverse' | null>(null)
+  const scrollDirectionHintAtRef = useRef(0)
   const [translate, setTranslate] = useState<{
     open: boolean
     loading: boolean
@@ -543,13 +549,18 @@ function CaptureSession({
       AUTO_SCROLL_MIN_STEP_DIP,
       Math.min(AUTO_SCROLL_MAX_STEP_DIP, boundedStep)
     )
-    return {
-      x: clamp(selection.x + selection.width / 2, 0, Math.max(0, screenW - 1)),
-      y: clamp(selection.y + selection.height / 2, 0, Math.max(0, screenH - 1)),
-      pixels,
-      preferredDelta: Math.round(pixels * scaleFactor)
+    const center = {
+      x: selection.x + selection.width / 2,
+      y: selection.y + selection.height / 2
     }
-  }, [selection, regionPhysical, screenW, screenH, scaleFactor])
+    return {
+      x: clamp(center.x, 0, Math.max(0, screenW - 1)),
+      y: clamp(center.y, 0, Math.max(0, screenH - 1)),
+      pixels,
+      preferredDelta: Math.round(pixels * scaleFactor),
+      targetPid: findScrollTargetPid(center, init.windows)
+    }
+  }, [selection, regionPhysical, screenW, screenH, scaleFactor, init.windows])
   autoScrollPlanRef.current = autoScrollPlan
 
   const directTranslateLayout = useMemo(() => {
@@ -680,6 +691,9 @@ function CaptureSession({
       }
 
       finishAutoScroll(null, null)
+      scrollDirectionSequenceRef.current = 0
+      scrollDirectionHintRef.current = null
+      scrollDirectionHintAtRef.current = 0
       const generation = ++scrollGenerationRef.current
       stitchRef.current.reset()
       capturePromiseRef.current = null
@@ -781,13 +795,36 @@ function CaptureSession({
             init.frame.capturedAt,
             regionPhysical
           )
+          let directionHint = preferredDirection
+          if (directionHint === null) {
+            try {
+              const latest = await window.snip.getScrollDirection()
+              if (latest.sequence < scrollDirectionSequenceRef.current) {
+                // 原生监听被重建，旧序号与旧方向都不能继续复用。
+                scrollDirectionSequenceRef.current = latest.sequence
+                scrollDirectionHintRef.current = null
+                scrollDirectionHintAtRef.current = 0
+              }
+              if (latest.sequence > scrollDirectionSequenceRef.current) {
+                scrollDirectionSequenceRef.current = latest.sequence
+                scrollDirectionHintRef.current = latest.direction
+                scrollDirectionHintAtRef.current = Date.now()
+              }
+              if (Date.now() - scrollDirectionHintAtRef.current <= SCROLL_DIRECTION_HINT_TTL_MS) {
+                directionHint = scrollDirectionHintRef.current
+              }
+            } catch {
+              // 旧 preload / 无监听权限时没有方向证据，拼接器会拒绝歧义候选。
+              directionHint = null
+            }
+          }
           const result = await appendScrollFrame(
             frame.dataURL,
             regionPhysical,
             generation,
             frame.cropped,
             preferredDelta,
-            preferredDirection
+            directionHint
           )
           if (result !== null) settleScrollStatus(result)
           return result
@@ -876,7 +913,8 @@ function CaptureSession({
             init.frame.capturedAt,
             plan.x,
             plan.y,
-            pixels
+            pixels,
+            plan.targetPid ?? undefined
           )
         } catch (error) {
           if (stillActive()) {

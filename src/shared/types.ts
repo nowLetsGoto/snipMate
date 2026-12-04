@@ -42,6 +42,12 @@ export interface CaptureFrame {
   capturedAt: number
 }
 
+/** 用于滚动目标定位的窗口矩形；可选 PID 用于把滚轮直接投递给目标应用。 */
+export interface WindowRect extends Rect {
+  pid?: number
+  windowId?: number
+}
+
 /** 遮罩窗初始化数据（主进程推送） */
 export interface CaptureInitData {
   mode: CaptureMode
@@ -56,7 +62,7 @@ export interface CaptureInitData {
    *   无权限 / 脚本超时 / 解析失败 / 平台不支持 / 该屏确实没有应用窗口。
    * 顺序不保证 z-order —— 消费方算法必须与顺序无关。
    */
-  windows: Rect[]
+  windows: WindowRect[]
   /**
    * F1 按下瞬间的光标位置，display-relative DIP。
    * null 表示主进程未取到 → 渲染层直接整屏。

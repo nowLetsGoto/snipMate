@@ -162,6 +162,21 @@ describe('normalizeToDisplay', () => {
     expect(normalizeToDisplay(raw, disp)).toHaveLength(1)
   })
 
+  it('保留原生窗口 PID 与 windowId 供自动滚轮定向投递', () => {
+    const raw: RawWindow[] = [
+      { app: 'WPS', pid: 42, windowId: 9001, x: 10, y: 20, w: 300, h: 400 }
+    ]
+    const out = normalizeToDisplay(raw, disp)
+    expect(out[0]).toMatchObject({
+      x: 10,
+      y: 20,
+      width: 300,
+      height: 400,
+      pid: 42,
+      windowId: 9001
+    })
+  })
+
   it('结果为整数', () => {
     const raw: RawWindow[] = [{ app: 'A', x: 10.4, y: 20.6, w: 100.3, h: 200.7 }]
     const out = normalizeToDisplay(raw, disp)

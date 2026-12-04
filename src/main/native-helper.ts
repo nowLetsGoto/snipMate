@@ -3,6 +3,7 @@ import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { app } from 'electron'
 import type { Rect } from '../shared/types'
+import type { CaptureScrollDirectionResult } from '../shared/ipc'
 import type { RawWindow } from './window-detect-utils'
 
 const ADDON_NAME = 'snipmate-native.node'
@@ -32,7 +33,11 @@ interface MacNativeAddon {
     height: number
   ) => Promise<Buffer>
   /** true 仅表示系统滚轮事件已提交，目标是否滚动由后续截图帧确认。 */
-  sendScrollAt?: (x: number, y: number, pixels: number) => boolean
+  sendScrollAt?: (x: number, y: number, pixels: number, targetPid?: number) => boolean
+  /** 监听全局真实滚轮，仅读方向，不改变/拦截事件。 */
+  startScrollMonitor?: () => boolean
+  stopScrollMonitor?: () => void
+  getScrollDirection?: () => CaptureScrollDirectionResult
 }
 
 let resolvedAddon: MacNativeAddon | null | undefined
@@ -64,11 +69,52 @@ export function hasMacNativeAddon(): boolean {
 }
 
 /** 在全局显示器逻辑坐标（DIP）投递向下滚轮；未投递时必须抛错。 */
-export function sendMacScrollAt(x: number, y: number, pixels: number): void {
+export function sendMacScrollAt(
+  x: number,
+  y: number,
+  pixels: number,
+  targetPid?: number
+): void {
   if (process.platform !== 'darwin') throw new Error('自动滚动截图仅支持 macOS')
   const sendScroll = loadMacNativeAddon()?.sendScrollAt
   if (typeof sendScroll !== 'function') throw new Error('macOS 原生滚动组件不可用，请重新构建原生组件')
-  if (sendScroll(x, y, pixels) !== true) throw new Error('macOS 滚轮事件未成功提交')
+  if (sendScroll(x, y, pixels, targetPid) !== true) throw new Error('macOS 滚轮事件未成功提交')
+}
+
+/** 启动只读滚轮监听；旧组件/无权限时返回 false，手动拼接退回无方向证据。 */
+export function startMacScrollMonitor(): boolean {
+  if (process.platform !== 'darwin') return false
+  const start = loadMacNativeAddon()?.startScrollMonitor
+  if (typeof start !== 'function') return false
+  try {
+    return start()
+  } catch {
+    return false
+  }
+}
+
+export function stopMacScrollMonitor(): void {
+  try {
+    loadMacNativeAddon()?.stopScrollMonitor?.()
+  } catch {
+    // 会话结束/应用退出时，清理监听失败不应阻断关闭流程。
+  }
+}
+
+export function getMacScrollDirection(): CaptureScrollDirectionResult {
+  const getDirection = loadMacNativeAddon()?.getScrollDirection
+  if (typeof getDirection !== 'function') return { direction: null, sequence: 0 }
+  try {
+    const result = getDirection()
+    const direction =
+      result.direction === 'forward' || result.direction === 'reverse' ? result.direction : null
+    return {
+      direction,
+      sequence: Number.isSafeInteger(result.sequence) && result.sequence >= 0 ? result.sequence : 0
+    }
+  } catch {
+    return { direction: null, sequence: 0 }
+  }
 }
 
 /**

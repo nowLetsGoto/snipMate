@@ -10,6 +10,7 @@ import type {
   CaptureIgnoreMousePayload,
   CapturePresentedPayload,
   CaptureScrollAtPayload,
+  CaptureScrollDirectionResult,
   CaptureScrollRegionPayload,
   CaptureScrollRegionResult,
   CaptureStartPayload,
@@ -30,7 +31,12 @@ import type {
   TranslateResult
 } from '../shared/types'
 import type { CaptureService } from './capture'
-import { sendMacScrollAt } from './native-helper'
+import {
+  getMacScrollDirection,
+  sendMacScrollAt,
+  startMacScrollMonitor,
+  stopMacScrollMonitor
+} from './native-helper'
 import type { SettingsStore } from './settings'
 import type { ShortcutManager } from './shortcuts'
 import type { TrayController } from './tray'
@@ -72,6 +78,13 @@ export class IpcRouter {
     // ---------- 截图 ----------
 
     ipcMain.handle(IPC.CaptureStart, async (_e, payload: CaptureStartPayload) => {
+      if (payload.mode === 'scroll') {
+        // 每轮新会话重置序号与方向，避免上一轮“向上”残留到新一轮。
+        stopMacScrollMonitor()
+        startMacScrollMonitor()
+      } else {
+        stopMacScrollMonitor()
+      }
       await actions.startCapture(payload.mode)
     })
 
@@ -242,23 +255,31 @@ export class IpcRouter {
       if (process.platform !== 'darwin') throw new Error('自动滚动截图仅支持 macOS')
 
       const display = screen.getAllDisplays().find((item) => item.id === payload.displayId)
-      const { x, y, pixels } = payload
+      const { x, y, pixels, targetPid } = payload
       if (
         !display ||
         !Number.isFinite(x) || !Number.isFinite(y) ||
         x < 0 || x >= display.bounds.width ||
         y < 0 || y >= display.bounds.height ||
-        !Number.isFinite(pixels) || pixels < 1 || pixels > 1200
+        !Number.isFinite(pixels) || pixels < 1 || pixels > 1200 ||
+        (targetPid !== undefined &&
+          (!Number.isSafeInteger(targetPid) || targetPid <= 0 || targetPid > 2147483647))
       ) {
-        throw new Error('滚动位置必须在当前显示器内，滚动步长应为 1–1200 像素')
+        throw new Error('滚动位置、目标应用或滚动步长不合法')
       }
 
       // Electron screen.bounds 与 CGEventSetLocation 均为全局显示器逻辑坐标（DIP）。
-      sendMacScrollAt(display.bounds.x + x, display.bounds.y + y, pixels)
+      // 有 PID 时定向投递给目标应用，避免全屏遮罩吞掉滚轮；无 PID 时由原生层回退 HID。
+      sendMacScrollAt(display.bounds.x + x, display.bounds.y + y, pixels, targetPid)
+    })
+
+    ipcMain.handle(IPC.CaptureScrollDirection, (): CaptureScrollDirectionResult => {
+      return getMacScrollDirection()
     })
 
     // 窗池化：取消只 hide 不 destroy，下次 F1 直接复用（秒开的关键）
     ipcMain.on(IPC.CaptureCancel, () => {
+      stopMacScrollMonitor()
       actions.endCapture()
     })
 
