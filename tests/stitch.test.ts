@@ -743,6 +743,54 @@ describe('StitchEngine', () => {
     expect(actual.pixels).toEqual(makeChatViewport(width, actual.height, 0).data)
   })
 
+  it('长消息中的嵌入图片跨多帧滚动时完整保留', () => {
+    fake = installFakeDocument()
+    const width = 320
+    const height = 120
+    const imageStart = 40
+    const imageEnd = 260
+    const viewport = (scrollTop: number, frameHeight = height): ImageData =>
+      makeFrame(width, frameHeight, (y) => {
+        const docY = scrollTop + y
+        if (docY >= imageStart && docY < imageEnd) return 0x224466 + (docY - imageStart)
+        return docY % 14 < 2 ? 0xdddddd : 0xffffff
+      })
+    const offsets = [0, 26, 61, 97, 132]
+    const e = new StitchEngine()
+    for (const offset of offsets) {
+      expect(e.appendFrame(viewport(offset)), `位移 ${offset}`).not.toBe('no-overlap')
+    }
+    expect(e.outputHeight).toBe(height + offsets.at(-1)!)
+    e.exportLong()
+    expect(fake.created[0].pixels).toEqual(
+      viewport(0, fake.created[0].height).data
+    )
+  })
+
+  it('跳过嵌入图片中段后回到断层，能完整回填图片下半部', () => {
+    fake = installFakeDocument()
+    const width = 320
+    const height = 120
+    const imageStart = 40
+    const imageEnd = 260
+    const viewport = (scrollTop: number, frameHeight = height): ImageData =>
+      makeFrame(width, frameHeight, (y) => {
+        const docY = scrollTop + y
+        if (docY >= imageStart && docY < imageEnd) return 0x224466 + (docY - imageStart)
+        return docY % 14 < 2 ? 0xdddddd : 0xffffff
+      })
+    const e = new StitchEngine()
+    expect(e.appendFrame(viewport(0))).toBe('added')
+    expect(e.appendFrame(viewport(140))).toBe('no-overlap')
+    expect(e.appendFrame(viewport(80))).toBe('added')
+    expect(e.appendFrame(viewport(110))).toBe('added')
+    expect(e.appendFrame(viewport(150))).toBe('added')
+    e.exportLong()
+    expect(fake.created[0].pixels).toEqual(
+      viewport(0, fake.created[0].height).data
+    )
+  })
+
   it('模拟带顶栏和底栏的聊天页：滚动正文不能被固定区域重复遮盖', () => {
     fake = installFakeDocument()
     const width = 320
