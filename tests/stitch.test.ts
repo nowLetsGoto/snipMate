@@ -580,6 +580,37 @@ describe('StitchEngine', () => {
     expect(e.outputHeight).toBe(height + delta * 2)
   })
 
+  it('纯空白行形成的唯一严格候选不能覆盖已知滚轮步长', () => {
+    const height = 100
+    const delta = 20
+    const white = 0xffffff
+    const isBlank = (y: number): boolean => (y >= 20 && y < 32) || y >= 88
+    const prev = makeFrame(W, height, (y) => (isBlank(y) ? white : 1000 + y * 37))
+    const next = makeFrame(W, height, (y) => {
+      if (y >= height - delta) return 7000 + y
+      const docY = y + delta
+      return isBlank(docY) ? white : 1000 + docY * 37
+    })
+    // 正确重叠区域加入 1 级蓝色噪声：严格哈希失效，但容错评分仍应找到真实步长。
+    for (let y = 0; y < height - delta; y++) {
+      const index = (y * W + 2) * 4
+      next.data[index + 2] = Math.min(255, next.data[index + 2] + 1)
+    }
+
+    const match = findScrollAlignment(prev, next, delta, null, 'forward')
+    expect(match?.direction).toBe('forward')
+    expect(match?.delta).toBe(delta)
+
+    // 手动滚动没有滚轮步长，只能靠方向；同样不能被空白行带到错误接缝。
+    const manual = findScrollAlignment(prev, next, null, null, 'forward')
+    expect(manual === null || manual.delta === delta).toBe(true)
+
+    const engine = new StitchEngine()
+    expect(engine.appendFrame(prev)).toBe('added')
+    expect(engine.appendFrame(next, delta, null, 'forward')).toBe('added')
+    expect(engine.outputHeight).toBe(height + delta)
+  })
+
   it('向上滚动遇到同分正反候选时无方向证据不追加，有 reverse 证据才追加到顶部', () => {
     const { prev, next, forwardDelta, reverseDelta } = makeDirectionAmbiguousPair()
 
@@ -673,6 +704,25 @@ describe('StitchEngine', () => {
     e.exportLong()
     const actual = fake.created[0]
     expect(actual.height).toBe(height + offsets.at(-1)!)
+    expect(actual.pixels).toEqual(makeChatViewport(width, actual.height, 0).data)
+  })
+
+  it('模拟白底聊天页向上滚动，长图逐像素连续且不重复消息', () => {
+    fake = installFakeDocument()
+    const width = 320
+    const height = 176
+    const offsets = [264, 217, 171, 129, 96, 72, 29, 8, 0]
+    const e = new StitchEngine()
+    for (const offset of offsets) {
+      expect(
+        e.appendFrame(makeChatViewport(width, height, offset), null, null, 'reverse'),
+        `位移 ${offset}`
+      ).not.toBe('no-overlap')
+    }
+    expect(e.outputHeight).toBe(height + offsets[0])
+    e.exportLong()
+    const actual = fake.created[0]
+    expect(actual.height).toBe(height + offsets[0])
     expect(actual.pixels).toEqual(makeChatViewport(width, actual.height, 0).data)
   })
 

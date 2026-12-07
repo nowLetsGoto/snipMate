@@ -99,6 +99,69 @@ function findStrictOverlapCandidates(
   return matches
 }
 
+/**
+ * 标记“有内容”的行：与页面主背景色明显不同的像素才算文字/图标。
+ * 纯白或纯背景色行不能单独证明滚动位移，否则会把接缝切进文字行。
+ */
+function buildRowInkMask(frame: ImageData): Uint8Array {
+  const { width, height, data } = frame
+  const sampleStep = Math.max(1, Math.floor(width / 800))
+  const backgroundCounts = new Map<number, number>()
+  for (let y = 0; y < height; y += sampleStep * 4) {
+    for (let x = 0; x < width; x += sampleStep * 4) {
+      const index = (y * width + x) * 4
+      const key = (data[index] << 16) | (data[index + 1] << 8) | data[index + 2]
+      backgroundCounts.set(key, (backgroundCounts.get(key) ?? 0) + 1)
+    }
+  }
+  let background = 0xffffff
+  let backgroundCount = -1
+  for (const [key, count] of backgroundCounts) {
+    if (count > backgroundCount) {
+      background = key
+      backgroundCount = count
+    }
+  }
+  const bgR = (background >> 16) & 0xff
+  const bgG = (background >> 8) & 0xff
+  const bgB = background & 0xff
+
+  const mask = new Uint8Array(height)
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x += sampleStep) {
+      const index = (y * width + x) * 4
+      const difference =
+        Math.abs(data[index] - bgR) +
+        Math.abs(data[index + 1] - bgG) +
+        Math.abs(data[index + 2] - bgB)
+      if (difference > 30) {
+        mask[y] = 1
+        break
+      }
+    }
+  }
+  return mask
+}
+
+function strictMatchHasEvidence(
+  prevInk: Uint8Array,
+  nextInk: Uint8Array,
+  prevStart: number,
+  nextStart: number,
+  overlap: number
+): boolean {
+  let informativeRows = 0
+  for (let row = 0; row < overlap; row++) {
+    if (prevInk[prevStart + row] || nextInk[nextStart + row]) informativeRows++
+  }
+  return informativeRows >= Math.max(1, Math.min(4, Math.round(overlap * 0.1)))
+}
+
+function withinPreferredDelta(delta: number, preferredDeltas: number[]): boolean {
+  if (preferredDeltas.length === 0) return true
+  return distanceToPreferred(delta, preferredDeltas) <= Math.max(12, Math.min(...preferredDeltas) * 0.3)
+}
+
 function minimumAlignmentRows(height: number): number {
   return Math.max(
     MIN_OVERLAP_ROWS,
@@ -396,6 +459,8 @@ function findDirectionalAlignment(
 
   for (let overlap = maxOverlap - MIN_SCROLL_ROWS; overlap >= minOverlap; overlap--) {
     const delta = Math.max(0, (direction === 'forward' ? prevHeight : nextHeight) - overlap)
+    // 自动滚轮有明确步长时，不允许“空白行恰好相似”的候选把接缝移到别处。
+    if (!withinPreferredDelta(delta, preferredDeltas)) continue
     const measured = alignmentScore(
       prevFrame,
       nextFrame,
@@ -522,6 +587,11 @@ function findScrollAlignmentWithFixedEdges(
   // profile 在纯色/重复列表中把相似区域误认为滚动位移。
   const prevContentHashes = prevHashes.slice(topFixedRows, prev.height - bottomFixedRows)
   const nextContentHashes = nextHashes.slice(topFixedRows, next.height - bottomFixedRows)
+  let inkMasks: [Uint8Array, Uint8Array] | null = null
+  const getInkMasks = (): [Uint8Array, Uint8Array] => {
+    inkMasks ??= [buildRowInkMask(prev), buildRowInkMask(next)]
+    return inkMasks
+  }
   const strictForward = findStrictOverlapCandidates(
     prevContentHashes,
     nextContentHashes
@@ -550,7 +620,26 @@ function findScrollAlignmentWithFixedEdges(
   }
   addStrictMatch(strictForward, 'forward')
   addStrictMatch(strictReverse, 'reverse')
-  if (strictMatches.length === 1) return strictMatches[0]
+  if (strictMatches.length === 1) {
+    const only = strictMatches[0]
+    const [prevInk, nextInk] = getInkMasks()
+    const prevStart =
+      topFixedRows + (only.direction === 'forward' ? prevScrollableHeight - only.overlap : 0)
+    const nextStart =
+      topFixedRows + (only.direction === 'forward' ? 0 : nextScrollableHeight - only.overlap)
+    const hasEvidence = strictMatchHasEvidence(
+      prevInk,
+      nextInk,
+      prevStart,
+      nextStart,
+      only.overlap
+    )
+    // 纯空白行形成的唯一候选没有内容证据；手动模式必须暂停，
+    // 自动模式则继续用已知滚轮步长尝试容错对齐。
+    if (!hasEvidence && preferredDeltas.length === 0) return null
+    // 唯一严格候选也必须与滚轮步长一致；否则可能是重复行造成的假接缝。
+    if (hasEvidence && withinPreferredDelta(only.delta, preferredDeltas)) return only
+  }
   if (strictMatches.length > 1) {
     // 完全重复的消息/卡片可能在 24、48、72px 等多个位置同分；同一组画面
     // 也可能同时匹配“向下”和“向上”两个方向。没有滚轮方向证据时，
@@ -565,7 +654,9 @@ function findScrollAlignmentWithFixedEdges(
         preferredRankScore(a.delta, preferredDeltas) -
         preferredRankScore(b.delta, preferredDeltas)
     )
-    if (ranked.length === 1) return ranked[0]
+    if (ranked.length === 1) {
+      return withinPreferredDelta(ranked[0].delta, preferredDeltas) ? ranked[0] : null
+    }
     const firstDistance = distanceToPreferred(ranked[0].delta, preferredDeltas)
     const secondDistance = distanceToPreferred(ranked[1].delta, preferredDeltas)
     const firstScore = preferredRankScore(ranked[0].delta, preferredDeltas)
