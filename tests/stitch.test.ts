@@ -416,6 +416,23 @@ describe('StitchEngine', () => {
     expect(e.outputHeight).toBe(H + (H - ov))
   })
 
+  it('暂停后从上方回到断层，无方向证据也能恢复顶部拼接', () => {
+    const e = new StitchEngine()
+    const width = 160
+    const height = 120
+    const delta = 40
+    const middle = makeCodeViewport(width, height, delta * 2, 0)
+    const jumped = makeCodeViewport(width, height, delta * 5, 1)
+    const upper = makeCodeViewport(width, height, delta, 1)
+
+    expect(e.appendFrame(middle)).toBe('added')
+    expect(e.appendFrame(jumped)).toBe('no-overlap')
+    expect(e.frameCount).toBe(1)
+    // 暂停探测不传方向：即使用户向上回到断层，也应识别为 reverse 并续采。
+    expect(e.appendFrame(upper)).toBe('added')
+    expect(e.outputHeight).toBe(height + delta)
+  })
+
   it('三帧链式重叠的累计偏移正确', () => {
     fake = installFakeDocument()
     const e = new StitchEngine()

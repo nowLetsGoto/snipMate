@@ -665,6 +665,12 @@ function CaptureSession({
         else updateScrollStatus('error')
         return
       }
+      // 暂停探测只有真正新增内容才解除暂停。duplicate/no-overlap 都保持
+      // paused，避免状态在 paused/waiting 间反复切换造成提示闪烁。
+      if (scrollStatusRef.current === 'paused' && result !== 'added') {
+        if (result === 'no-overlap' && !autoScrollRef.current) updateScrollStatus('paused')
+        return
+      }
       if (result === 'no-overlap') {
         if (autoScrollRef.current) finishAutoScroll('相邻帧没有可信重叠，自动滚动已停止', 'paused')
         else updateScrollStatus('paused')
@@ -799,7 +805,9 @@ function CaptureSession({
             regionPhysical
           )
           let directionHint = preferredDirection
-          if (directionHint === null) {
+          // 暂停恢复不绑定当前滚轮方向：用户可能向上或向下回到断层，
+          // 由拼接器双向寻找唯一可信接缝，避免反向回滚永远对不上。
+          if (directionHint === null && !probe) {
             try {
               const latest = await window.snip.getScrollDirection()
               if (latest.sequence < scrollDirectionSequenceRef.current) {
