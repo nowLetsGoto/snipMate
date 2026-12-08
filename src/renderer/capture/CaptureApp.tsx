@@ -47,9 +47,9 @@ interface AutoScrollPlan {
   /** 系统滚轮投递点：显示器相对 DIP。 */
   x: number
   y: number
-  /** 每次向下滚动的 DIP 步长，保守保留大部分重叠。 */
+  /** 每个匀速 tick 投递的 DIP 步长（小步高频）。 */
   pixels: number
-  /** 该步长对应的物理像素位移，作为拼接的硬先验。 */
+  /** 一个抓帧间隔内的预期物理位移，作为拼接的硬先验。 */
   preferredDelta: number
   /** 选区所属应用 PID；没有窗口元数据时为 null，由原生层走 HID 回退。 */
   targetPid: number | null
@@ -68,10 +68,11 @@ const SCROLL_TOOLBAR_WIDTH = 174
 const SCROLL_TOOLBAR_HEIGHT = 44
 const SCROLL_UI_GAP = 12
 const AUTO_SCROLL_SETTLE_MS = 140
-const AUTO_SCROLL_STEP_RATIO = 0.28
+/** 匀速滚轮 tick 间隔：小步高频投递，页面观感为连续匀速滚动。 */
+const AUTO_SCROLL_TICK_MS = 40
+/** 匀速速度：每秒滚过 1.1 个选区高度；抓帧间隔内位移≈12%，重叠充足。 */
+const AUTO_SCROLL_VIEWPORTS_PER_SECOND = 1.1
 const SCROLL_DIRECTION_HINT_TTL_MS = 1500
-const AUTO_SCROLL_MIN_STEP_DIP = 12
-const AUTO_SCROLL_MAX_STEP_DIP = 220
 const AUTO_SCROLL_BUTTON_WIDTH = 188
 const DIRECT_TRANSLATE_PANEL_WIDTH = 320
 const DIRECT_TRANSLATE_PANEL_MIN_HEIGHT = 180
@@ -189,7 +190,6 @@ function CaptureSession({
   const autoScrollGenerationRef = useRef(0)
   const autoScrollPlanRef = useRef<AutoScrollPlan | null>(null)
   const autoScrollPacerRef = useRef(new AutoScrollPacer())
-  const autoLoopRunningRef = useRef(false)
   const scrollDirectionSequenceRef = useRef(0)
   const scrollDirectionHintRef = useRef<'forward' | 'reverse' | null>(null)
   const scrollDirectionHintAtRef = useRef(0)
@@ -211,6 +211,8 @@ function CaptureSession({
   /** 空闲 Canvas 尚未构建时，导出动作可用它立即触发。 */
   const prepareBaseCanvasRef = useRef<(() => void) | null>(null)
   const stitchRef = useRef<StitchEngine>(new StitchEngine())
+  const selectionRef = useRef<Rect | null>(selection)
+  selectionRef.current = selection
   const scrollStartGateRef = useRef<ScrollStartGate>(new ScrollStartGate())
   const scrollGenerationRef = useRef(0)
   const capturePromiseRef = useRef<Promise<ScrollCaptureOutcome> | null>(null)
@@ -282,8 +284,9 @@ function CaptureSession({
   // 光标不在本屏时选区置空；手动交互（mousedown）后停止跟随。
   useEffect(() => {
     return window.snip.onCaptureCursor((payload) => {
-      if (!autoFollowRef.current) return
+      // 光标位置始终记录：悬停门控与自动跟随都依赖最新值。
       cursorRef.current = payload
+      if (!autoFollowRef.current) return
       if (hoverRafRef.current) return
       hoverRafRef.current = true
       requestAnimationFrame(() => {
@@ -541,17 +544,41 @@ function CaptureSession({
     }
   }, [selection, screenW, screenH])
 
+  const scrollLayoutRef = useRef(scrollLayout)
+  scrollLayoutRef.current = scrollLayout
+
   /**
-   * 自动滚动使用选区高度的约 28% 作为步长，至少保留 70% 的可匹配重叠；
+   * 悬停门控：鼠标在选区内或自动按钮上才运行自动采集；移出即暂停滚轮与
+   * 抓帧（模式保持武装），移入自动恢复，避免用户离开时页面失控滚动。
+   * 无光标证据时不阻断（兼容旧 preload 无广播的场景）。
+   */
+  const isHoverInsideCaptureZone = useCallback((): boolean => {
+    const cursor = cursorRef.current
+    const sel = selectionRef.current
+    if (!cursor || !sel) return true
+    const bounds = initRef.current.frame.display.bounds
+    const x = cursor.point.x - bounds.x
+    const y = cursor.point.y - bounds.y
+    const inSelection =
+      x >= sel.x && x <= sel.x + sel.width && y >= sel.y && y <= sel.y + sel.height
+    const ctl = scrollLayoutRef.current.autoControlStyle
+    const left = typeof ctl.left === 'number' ? ctl.left : 0
+    const top = typeof ctl.top === 'number' ? ctl.top : 0
+    const width = typeof ctl.width === 'number' ? ctl.width : 0
+    const height = typeof ctl.height === 'number' ? ctl.height : 0
+    const inControl = x >= left && x <= left + width && y >= top && y <= top + height
+    return inSelection || inControl
+  }, [])
+
+  /**
+   * 匀速自动滚动计划：速度 = 1.1 个选区高度/秒，拆成 40ms 的小步滚轮；
+   * 抓帧间隔（110ms）内预期位移≈12% 选区高，保留≈88% 可匹配重叠。
    * 投递点在选区中心，避免把滚轮交给固定侧栏或浮层。向下/向上共用同一计划。
    */
   const autoScrollPlan = useMemo<AutoScrollPlan | null>(() => {
     if (!selection || !regionPhysical) return null
-    const boundedStep = Math.max(1, Math.round(selection.height * AUTO_SCROLL_STEP_RATIO))
-    const pixels = Math.max(
-      AUTO_SCROLL_MIN_STEP_DIP,
-      Math.min(AUTO_SCROLL_MAX_STEP_DIP, boundedStep)
-    )
+    const speedPhysical = regionPhysical.height * AUTO_SCROLL_VIEWPORTS_PER_SECOND
+    const tickDIP = (speedPhysical / scaleFactor) * (AUTO_SCROLL_TICK_MS / 1000)
     const center = {
       x: selection.x + selection.width / 2,
       y: selection.y + selection.height / 2
@@ -559,8 +586,11 @@ function CaptureSession({
     return {
       x: clamp(center.x, 0, Math.max(0, screenW - 1)),
       y: clamp(center.y, 0, Math.max(0, screenH - 1)),
-      pixels,
-      preferredDelta: Math.round(pixels * scaleFactor),
+      pixels: clamp(Math.round(tickDIP), 1, 220),
+      preferredDelta: Math.max(
+        1,
+        Math.round(speedPhysical * (SCROLL_CAPTURE_INTERVAL / 1000))
+      ),
       targetPid: findScrollTargetPid(center, init.windows)
     }
   }, [selection, regionPhysical, screenW, screenH, scaleFactor, init.windows])
@@ -915,135 +945,100 @@ function CaptureSession({
     ]
   )
 
-  // 人工滚动采样：自动滚动开启时由闭环接管节拍，避免两套定时器抢占单飞抓帧。
+  // 抓帧采样：手动/自动共用一个定时器（单飞抓帧天然互斥）。
+  // 自动模式带方向与步长先验，结果交 pacer 决策；悬停门控未通过时跳过本轮。
   const captureInterval =
     scrollStatus === 'paused' ? SCROLL_PAUSED_PROBE_INTERVAL : SCROLL_CAPTURE_INTERVAL
   useEffect(() => {
-    if (phase !== 'scroll' || autoScrollActive) return
+    if (phase !== 'scroll') return
     const timer = window.setInterval(() => {
-      void captureScrollFrame()
-    }, captureInterval)
-    return () => window.clearInterval(timer)
-  }, [phase, autoScrollActive, captureInterval, captureScrollFrame])
-
-  /**
-   * 飞书式自动滚动闭环：投递一小步滚轮 → 等待动效稳定 → 抓帧验证增量 →
-   * 才允许投递下一小步。没有可验证位移就重试并缓慢加大步长，连续静止判定
-   * 到底；断层/反向/错误立刻停止。这样既不会受人工快速甩动影响，也不会
-   * 把相邻帧无法对齐的内容盲拼成长图。
-   */
-  useEffect(() => {
-    if (
-      !autoScrollActive ||
-      phase !== 'scroll' ||
-      !autoScrollPlan ||
-      autoLoopRunningRef.current
-    ) {
-      return
-    }
-    const generation = autoScrollGenerationRef.current
-    let cancelled = false
-    autoLoopRunningRef.current = true
-    const sleep = (ms: number): Promise<void> =>
-      new Promise((resolve) => {
-        window.setTimeout(resolve, ms)
-      })
-    const stillActive = (): boolean =>
-      !cancelled &&
-      autoScrollRef.current &&
-      autoScrollGenerationRef.current === generation &&
-      phaseRef.current === 'scroll' &&
-      !exportingRef.current
-
-    const loop = async (): Promise<void> => {
-      let stepScale = 1
-      while (stillActive()) {
-        const plan = autoScrollPlanRef.current
-        if (!plan) break
-        const mode = autoScrollDirectionRef.current
-        const inFlight = capturePromiseRef.current
-        if (inFlight) {
-          await inFlight
-          if (!stillActive()) break
-        }
-        const pixels = clamp(Math.round(plan.pixels * stepScale), 1, 1200)
-        const preferredDelta = Math.max(1, Math.round(plan.preferredDelta * stepScale))
-        try {
-          await window.snip.scrollCaptureAt(
-            init.frame.displayId,
-            init.frame.capturedAt,
-            plan.x,
-            plan.y,
-            pixels,
-            plan.targetPid ?? undefined,
-            mode === 'reverse'
-          )
-        } catch (error) {
-          if (stillActive()) {
-            console.error('[scroll] 自动滚动失败：', error)
-            finishAutoScroll(formatAutoScrollError(error) || '自动滚动不可用', 'error')
-          }
-          break
-        }
-        await sleep(AUTO_SCROLL_SETTLE_MS)
-        if (!stillActive()) break
-
-        const before = {
-          outputHeight: stitchRef.current.outputHeight,
-          frameCount: stitchRef.current.frameCount
-        }
-        const outcome = await captureScrollFrame({
-          preferredDelta,
-          preferredDirection: mode,
-          // 平滑滚动动画可能还没滚完：先等收敛重抓，再判定是否真断层。
-          settleRetries: 2
-        })
-        if (!stillActive()) break
-        const after = {
-          outputHeight: stitchRef.current.outputHeight,
-          frameCount: stitchRef.current.frameCount
-        }
+      if (!autoScrollRef.current) {
+        void captureScrollFrame()
+        return
+      }
+      if (!isHoverInsideCaptureZone()) return
+      const mode = autoScrollDirectionRef.current
+      const before = {
+        outputHeight: stitchRef.current.outputHeight,
+        frameCount: stitchRef.current.frameCount
+      }
+      void captureScrollFrame({
+        preferredDelta: autoScrollPlanRef.current?.preferredDelta ?? null,
+        preferredDirection: mode,
+        // 平滑滚动动画可能还没滚完：先等收敛重抓，再判定是否真断层。
+        settleRetries: 1
+      }).then((outcome) => {
+        if (!autoScrollRef.current || outcome === null) return
         const decision = autoScrollPacerRef.current.observe({
           result: outcome,
           before,
-          after,
+          after: {
+            outputHeight: stitchRef.current.outputHeight,
+            frameCount: stitchRef.current.frameCount
+          },
           direction: stitchRef.current.lastScrollDirection,
           mode
         })
         if (decision.action === 'pause') {
-          if (autoScrollRef.current) {
-            finishAutoScroll(decision.reason, outcome === 'error' ? 'error' : 'paused')
-          }
-          break
-        }
-        if (decision.action === 'complete') {
+          finishAutoScroll(decision.reason, outcome === 'error' ? 'error' : 'paused')
+        } else if (decision.action === 'complete') {
           finishAutoScroll(decision.reason, 'completed')
-          break
         }
-        stepScale = decision.stepScale
-        await sleep(AUTO_SCROLL_SETTLE_MS)
+      })
+    }, captureInterval)
+    return () => window.clearInterval(timer)
+  }, [phase, captureInterval, captureScrollFrame, finishAutoScroll, isHoverInsideCaptureZone])
+
+  /**
+   * 匀速滚轮 tick：与抓帧解耦，每 40ms 投递一小步，页面连续匀速滚动；
+   * 抓帧独立按 110ms 验证重叠，断层/反向/连续静止由 pacer 停止整体。
+   * 悬停门控：鼠标移出选区与自动按钮即停发滚轮，移入自动恢复。
+   */
+  useEffect(() => {
+    if (!autoScrollActive || phase !== 'scroll') return
+    const generation = autoScrollGenerationRef.current
+    const timer = window.setInterval(() => {
+      if (
+        !autoScrollRef.current ||
+        autoScrollGenerationRef.current !== generation ||
+        exportingRef.current ||
+        !isHoverInsideCaptureZone()
+      ) {
+        return
       }
-    }
-    void loop()
-    return () => {
-      cancelled = true
-      autoLoopRunningRef.current = false
-    }
+      const plan = autoScrollPlanRef.current
+      if (!plan) return
+      void window.snip
+        .scrollCaptureAt(
+          init.frame.displayId,
+          init.frame.capturedAt,
+          plan.x,
+          plan.y,
+          plan.pixels,
+          plan.targetPid ?? undefined,
+          autoScrollDirectionRef.current === 'reverse'
+        )
+        .catch((error) => {
+          if (autoScrollRef.current && autoScrollGenerationRef.current === generation) {
+            console.error('[scroll] 自动滚动失败：', error)
+            finishAutoScroll(formatAutoScrollError(error) || '自动滚动不可用', 'error')
+          }
+        })
+    }, AUTO_SCROLL_TICK_MS)
+    return () => window.clearInterval(timer)
   }, [
     autoScrollActive,
     phase,
-    autoScrollPlan,
-    captureScrollFrame,
-    finishAutoScroll,
+    init.frame.displayId,
     init.frame.capturedAt,
-    init.frame.displayId
+    finishAutoScroll,
+    isHoverInsideCaptureZone
   ])
 
   useEffect(() => {
     return () => {
       autoScrollRef.current = false
       autoScrollGenerationRef.current++
-      autoLoopRunningRef.current = false
       scrollStartGateRef.current.clear()
       scrollGenerationRef.current++
       exportingRef.current = false
