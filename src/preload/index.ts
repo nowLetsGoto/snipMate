@@ -54,9 +54,10 @@ const api: SnipAPI = {
     x: number,
     y: number,
     pixels: number,
-    targetPid?: number
+    targetPid?: number,
+    up?: boolean
   ): Promise<void> {
-    return ipcRenderer.invoke(IPC.CaptureScrollAt, { displayId, capturedAt, x, y, pixels, targetPid })
+    return ipcRenderer.invoke(IPC.CaptureScrollAt, { displayId, capturedAt, x, y, pixels, targetPid, up })
   },
   getScrollDirection(reset = false): Promise<CaptureScrollDirectionResult> {
     return ipcRenderer.invoke(IPC.CaptureScrollDirection, reset)

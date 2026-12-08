@@ -256,13 +256,14 @@ export class IpcRouter {
       if (process.platform !== 'darwin') throw new Error('自动滚动截图仅支持 macOS')
 
       const display = screen.getAllDisplays().find((item) => item.id === payload.displayId)
-      const { x, y, pixels, targetPid } = payload
+      const { x, y, pixels, targetPid, up } = payload
       if (
         !display ||
         !Number.isFinite(x) || !Number.isFinite(y) ||
         x < 0 || x >= display.bounds.width ||
         y < 0 || y >= display.bounds.height ||
         !Number.isFinite(pixels) || pixels < 1 || pixels > 1200 ||
+        (up !== undefined && typeof up !== 'boolean') ||
         (targetPid !== undefined &&
           (!Number.isSafeInteger(targetPid) || targetPid <= 0 || targetPid > 2147483647))
       ) {
@@ -276,7 +277,7 @@ export class IpcRouter {
       const globalY = display.bounds.y + y
       const nativePid = getMacScrollTargetPid(globalX, globalY)
       const resolvedPid = nativePid !== null && nativePid > 0 ? nativePid : targetPid
-      sendMacScrollAt(globalX, globalY, pixels, resolvedPid)
+      sendMacScrollAt(globalX, globalY, pixels, resolvedPid, up === true)
     })
 
     ipcMain.handle(

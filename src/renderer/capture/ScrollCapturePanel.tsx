@@ -27,9 +27,12 @@ export interface ScrollCapturePanelProps {
   onCopy: () => void
   onSave: () => void
   onPin: () => void
-  /** 选区底部自动滚动开关：再次点击取消自动滚动。 */
+  /** 自动采集是否运行中（决定按钮高亮与停止文案）。 */
   autoScrollActive: boolean
-  onToggleAutoScroll: () => void
+  /** 选区底部自动采集方向：forward=向下、reverse=向上。 */
+  autoScrollDirection: 'forward' | 'reverse'
+  /** 选区底部双按钮：再点同方向停止，点另一方向换向重启。 */
+  onToggleAutoScroll: (direction: 'forward' | 'reverse') => void
   previewStyle: React.CSSProperties
   toolbarStyle: React.CSSProperties
   autoControlStyle: React.CSSProperties
@@ -62,6 +65,7 @@ export function ScrollCapturePanel(props: ScrollCapturePanelProps): React.JSX.El
     onSave,
     onPin,
     autoScrollActive,
+    autoScrollDirection,
     onToggleAutoScroll,
     previewStyle,
     toolbarStyle,
@@ -129,7 +133,11 @@ export function ScrollCapturePanel(props: ScrollCapturePanelProps): React.JSX.El
                     : 'bg-accent'
               }`}
             />
-            <span className="truncate text-xs font-medium text-ink">{STATUS_TEXT[status]}</span>
+            <span className="truncate text-xs font-medium text-ink">
+              {status === 'completed' && autoScrollDirection === 'reverse'
+                ? '已到页面顶部'
+                : STATUS_TEXT[status]}
+            </span>
           </div>
           <span className="shrink-0 text-[11px] text-ink-secondary">{frameCount} 帧</span>
         </header>
@@ -196,27 +204,40 @@ export function ScrollCapturePanel(props: ScrollCapturePanelProps): React.JSX.El
         </button>
       </div>
 
-      {/* 选区底部：点击开始自动滚动，再次点击取消；悬停时临时接管鼠标点击。 */}
-      <button
-        type="button"
-        className={`absolute flex select-none items-center justify-center gap-2 rounded-card border px-3 text-xs font-medium shadow-pop transition-colors ${
-          autoScrollActive
-            ? 'border-primary bg-primary text-white'
-            : 'border-mist bg-paper text-ink hover:border-primary'
-        } ${exporting ? 'cursor-not-allowed opacity-40' : ''}`}
+      {/* 选区底部：向下/向上两个自动采集小按钮；再点同方向停止，点另一方向换向。 */}
+      <div
+        className="absolute flex select-none gap-1"
         style={autoControlStyle}
-        aria-pressed={autoScrollActive}
-        title={autoScrollActive ? '停止自动滚动截图' : '开始自动滚动截图'}
-        disabled={exporting}
         onMouseEnter={handleEnter}
         onMouseLeave={handleLeave}
         onMouseDown={(event) => event.stopPropagation()}
-        onClick={onToggleAutoScroll}
       >
-        <Icon name="scroll" />
-        <span>{autoScrollActive ? '停止自动滚动' : '自动滚动截图'}</span>
-        {autoScrollActive && <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-white" />}
-      </button>
+        {(['forward', 'reverse'] as const).map((direction) => {
+          const active = autoScrollActive && autoScrollDirection === direction
+          const label = direction === 'forward' ? '向下' : '向上'
+          return (
+            <button
+              key={direction}
+              type="button"
+              className={`flex h-full flex-1 items-center justify-center gap-1 rounded-card border px-2 text-xs font-medium shadow-pop transition-colors ${
+                active
+                  ? 'border-primary bg-primary text-white'
+                  : 'border-mist bg-paper text-ink hover:border-primary'
+              } ${exporting ? 'cursor-not-allowed opacity-40' : ''}`}
+              aria-pressed={active}
+              title={active ? `停止${label}自动滚动截图` : `开始${label}自动滚动截图`}
+              disabled={exporting}
+              onClick={() => onToggleAutoScroll(direction)}
+            >
+              <span className={`inline-flex ${direction === 'reverse' ? 'rotate-180' : ''}`}>
+                <Icon name="scroll" />
+              </span>
+              <span>{active ? `停止${label}` : `${label}采集`}</span>
+              {active && <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-white" />}
+            </button>
+          )
+        })}
+      </div>
     </>
   )
 }

@@ -139,10 +139,12 @@ export interface CaptureScrollAtPayload {
   /** 本显示器内的逻辑坐标（DIP），由主进程换算为全局坐标。 */
   x: number
   y: number
-  /** 向下滚动的像素步长，范围 1..1200。 */
+  /** 滚动的像素步长，范围 1..1200。 */
   pixels: number
   /** 选区所属应用 PID；提供时用 CGEventPostToPid 定向投递，避免遮罩截获。 */
   targetPid?: number
+  /** true 投递向上滚轮（向上自动采集）；默认向下。 */
+  up?: boolean
 }
 
 export interface CaptureScrollDirectionResult {
@@ -242,14 +244,15 @@ export interface SnipAPI {
   grabFrame(displayId: number, capturedAt: number, hideOverlay?: boolean): Promise<CaptureFrame>
   /** regionPhysical 相对显示器、以物理像素计；cropped=false 时返回全屏供渲染层裁剪。 */
   grabScrollRegion(displayId: number, capturedAt: number, regionPhysical: Rect): Promise<CaptureScrollRegionResult>
-  /** 在选区内的显示器相对 DIP 点向下滚动；缺少 macOS 辅助功能权限时拒绝。 */
+  /** 在选区内的显示器相对 DIP 点滚动（默认向下，up=true 向上）；缺少 macOS 辅助功能权限时拒绝。 */
   scrollCaptureAt(
     displayId: number,
     capturedAt: number,
     x: number,
     y: number,
     pixels: number,
-    targetPid?: number
+    targetPid?: number,
+    up?: boolean
   ): Promise<void>
   /** 获取最近一次真实滚轮方向与序号；reset=true 时新建滚动会话并重置序号。 */
   getScrollDirection(reset?: boolean): Promise<CaptureScrollDirectionResult>

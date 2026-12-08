@@ -199,7 +199,29 @@ describe('自动滚轮目标与方向 IPC', () => {
       pixels: 30,
       targetPid: 123
     })
-    expect(ipcMocks.sendScrollAt).toHaveBeenCalledWith(10, 20, 30, 123)
+    expect(ipcMocks.sendScrollAt).toHaveBeenCalledWith(10, 20, 30, 123, false)
+  })
+
+  it('CaptureScrollAt up=true 时向原生层传递向上滚轮标志', () => {
+    createRouter()
+    const handler = ipcMocks.handlers.get(IPC.CaptureScrollAt)
+    handler!(
+      { sender: {} },
+      { displayId: 1, capturedAt: 42, x: 10, y: 20, pixels: 30, targetPid: 123, up: true }
+    )
+    expect(ipcMocks.sendScrollAt).toHaveBeenCalledWith(10, 20, 30, 123, true)
+  })
+
+  it('CaptureScrollAt 拒绝非布尔 up', () => {
+    createRouter()
+    const handler = ipcMocks.handlers.get(IPC.CaptureScrollAt)
+    expect(() =>
+      handler!(
+        { sender: {} },
+        { displayId: 1, capturedAt: 42, x: 10, y: 20, pixels: 30, up: 'yes' as unknown as boolean }
+      )
+    ).toThrow()
+    expect(ipcMocks.sendScrollAt).not.toHaveBeenCalled()
   })
 
   it('主进程按全局屏幕点解析目标 PID，并优先于渲染层提示', () => {
@@ -211,7 +233,7 @@ describe('自动滚轮目标与方向 IPC', () => {
       { displayId: 1, capturedAt: 42, x: 10, y: 20, pixels: 30, targetPid: 123 }
     )
     expect(ipcMocks.getScrollTargetPid).toHaveBeenCalledWith(10, 20)
-    expect(ipcMocks.sendScrollAt).toHaveBeenCalledWith(10, 20, 30, 77)
+    expect(ipcMocks.sendScrollAt).toHaveBeenCalledWith(10, 20, 30, 77, false)
   })
 
   it.each([0, -1, 1.5, Number.NaN])('拒绝非法 targetPid=%s', (targetPid) => {

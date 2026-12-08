@@ -26,6 +26,8 @@ export interface AutoScrollObservation {
   before: AutoScrollSnapshot
   after: AutoScrollSnapshot
   direction: 'forward' | 'reverse' | null
+  /** 本次自动采集的方向：forward=向下、reverse=向上；反向滚动即暂停。 */
+  mode?: 'forward' | 'reverse'
 }
 
 export interface AutoScrollDecision {
@@ -48,7 +50,7 @@ export class AutoScrollPacer {
   }
 
   observe(observation: AutoScrollObservation): AutoScrollDecision {
-    const { result, before, after, direction } = observation
+    const { result, before, after, direction, mode = 'forward' } = observation
     if (result === 'error' || result === null) {
       this.stalled = 0
       return { action: 'pause', reason: '抓帧失败或截图会话已结束', stepScale: 1 }
@@ -57,9 +59,16 @@ export class AutoScrollPacer {
       this.stalled = 0
       return { action: 'pause', reason: '相邻帧没有可信重叠，自动滚动已停止', stepScale: 1 }
     }
-    if (result === 'reverse' || direction === 'reverse') {
+    if (result === 'reverse' || (direction !== null && direction !== mode)) {
       this.stalled = 0
-      return { action: 'pause', reason: '检测到向上滚动，自动滚动已停止', stepScale: 1 }
+      return {
+        action: 'pause',
+        reason:
+          mode === 'forward'
+            ? '检测到向上滚动，自动滚动已停止'
+            : '检测到向下滚动，自动滚动已停止',
+        stepScale: 1
+      }
     }
 
     const progressed =
@@ -68,7 +77,14 @@ export class AutoScrollPacer {
       this.stalled += 1
       if (this.stalled >= this.stallLimit) {
         this.stalled = 0
-        return { action: 'complete', reason: '连续多帧无新增内容，已到页面底部', stepScale: 1 }
+        return {
+          action: 'complete',
+          reason:
+            mode === 'forward'
+              ? '连续多帧无新增内容，已到页面底部'
+              : '连续多帧无新增内容，已到页面顶部',
+          stepScale: 1
+        }
       }
       return {
         action: 'retry',

@@ -196,3 +196,58 @@ describe('AutoScrollPacer', () => {
     ).toBe('advance')
   })
 })
+
+describe('向上自动采集模式', () => {
+  it('向上位移确认增长则 advance，检测到向下滚动立即 pause', () => {
+    const engine = new StitchEngine()
+    const pacer = new AutoScrollPacer()
+    expect(engine.appendFrame(documentFrame(96))).toBe('added')
+
+    const before = snapshot(engine)
+    const result = engine.appendFrame(documentFrame(96 - 18), 18, null, 'reverse')
+    const decision = pacer.observe({
+      result,
+      before,
+      after: snapshot(engine),
+      direction: engine.lastScrollDirection,
+      mode: 'reverse'
+    })
+    expect(result).toBe('added')
+    expect(decision.action).toBe('advance')
+
+    const beforeDown = snapshot(engine)
+    const down = engine.appendFrame(documentFrame(96), 18, null, 'forward')
+    const downDecision = pacer.observe({
+      result: down,
+      before: beforeDown,
+      after: snapshot(engine),
+      direction: engine.lastScrollDirection,
+      mode: 'reverse'
+    })
+    expect(downDecision.action).toBe('pause')
+    expect(downDecision.reason).toContain('向下')
+  })
+
+  it('向上模式连续静止判定到顶而非到底', () => {
+    const pacer = new AutoScrollPacer()
+    const still = { outputHeight: 100, frameCount: 1 }
+    let decision = pacer.observe({
+      result: 'duplicate',
+      before: still,
+      after: still,
+      direction: null,
+      mode: 'reverse'
+    })
+    for (let i = 0; i < 3; i++) {
+      decision = pacer.observe({
+        result: 'duplicate',
+        before: still,
+        after: still,
+        direction: null,
+        mode: 'reverse'
+      })
+    }
+    expect(decision.action).toBe('complete')
+    expect(decision.reason).toContain('顶部')
+  })
+})

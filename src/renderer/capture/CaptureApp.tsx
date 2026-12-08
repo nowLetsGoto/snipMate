@@ -181,6 +181,9 @@ function CaptureSession({
   /** 定时器闭包读取的最新状态：暂停后把采集切换为恢复探测。 */
   const scrollStatusRef = useRef<ScrollCaptureStatus>(scrollStatus)
   const [autoScrollActive, setAutoScrollActive] = useState(false)
+  /** 当前自动采集方向：forward=向下、reverse=向上；两个小按钮各自开关。 */
+  const [autoScrollDirection, setAutoScrollDirection] = useState<'forward' | 'reverse'>('forward')
+  const autoScrollDirectionRef = useRef<'forward' | 'reverse'>('forward')
   const [autoScrollNotice, setAutoScrollNotice] = useState<string | null>(null)
   const autoScrollRef = useRef(false)
   const autoScrollGenerationRef = useRef(0)
@@ -540,7 +543,7 @@ function CaptureSession({
 
   /**
    * 自动滚动使用选区高度的约 28% 作为步长，至少保留 70% 的可匹配重叠；
-   * 投递点在选区中心，避免把滚轮交给固定侧栏或浮层。
+   * 投递点在选区中心，避免把滚轮交给固定侧栏或浮层。向下/向上共用同一计划。
    */
   const autoScrollPlan = useMemo<AutoScrollPlan | null>(() => {
     if (!selection || !regionPhysical) return null
@@ -579,33 +582,42 @@ function CaptureSession({
     return { left, top, width, height }
   }, [selection, screenW, screenH])
 
-  const toggleAutoScroll = useCallback((): void => {
-    if (autoScrollRef.current) {
-      finishAutoScroll(null, 'waiting')
-      return
-    }
-    if (phaseRef.current !== 'scroll' || !autoScrollPlan || !regionPhysical || exportingRef.current) {
-      return
-    }
-    if (stitchRef.current.frameCount === 0) {
-      setAutoScrollNotice('首帧尚未准备完成，请稍候再启动自动滚动')
-      return
-    }
-    if (scrollStatusRef.current === 'paused') {
-      setAutoScrollNotice('请先滚回中断处，再启动自动滚动')
-      return
-    }
-    if (scrollStatusRef.current === 'error') {
-      setAutoScrollNotice('抓帧失败，请重新开始滚动截图')
-      return
-    }
-    autoScrollPacerRef.current.reset()
-    autoScrollRef.current = true
-    autoScrollGenerationRef.current += 1
-    setAutoScrollActive(true)
-    setAutoScrollNotice(null)
-    updateScrollStatus('auto')
-  }, [autoScrollPlan, regionPhysical, finishAutoScroll, updateScrollStatus])
+  const toggleAutoScroll = useCallback(
+    (direction: 'forward' | 'reverse'): void => {
+      if (autoScrollRef.current) {
+        // 再点同方向 = 停止；点另一方向 = 换向重启（代次递增取消在途滚轮）。
+        if (autoScrollDirectionRef.current === direction) {
+          finishAutoScroll(null, 'waiting')
+          return
+        }
+        finishAutoScroll(null, null)
+      }
+      if (phaseRef.current !== 'scroll' || !autoScrollPlan || !regionPhysical || exportingRef.current) {
+        return
+      }
+      if (stitchRef.current.frameCount === 0) {
+        setAutoScrollNotice('首帧尚未准备完成，请稍候再启动自动滚动')
+        return
+      }
+      if (scrollStatusRef.current === 'paused') {
+        setAutoScrollNotice('请先滚回中断处，再启动自动滚动')
+        return
+      }
+      if (scrollStatusRef.current === 'error') {
+        setAutoScrollNotice('抓帧失败，请重新开始滚动截图')
+        return
+      }
+      autoScrollDirectionRef.current = direction
+      setAutoScrollDirection(direction)
+      autoScrollPacerRef.current.reset()
+      autoScrollRef.current = true
+      autoScrollGenerationRef.current += 1
+      setAutoScrollActive(true)
+      setAutoScrollNotice(null)
+      updateScrollStatus('auto')
+    },
+    [autoScrollPlan, regionPhysical, finishAutoScroll, updateScrollStatus]
+  )
 
   const syncStitchState = useCallback((): void => {
     const engine = stitchRef.current
@@ -678,7 +690,7 @@ function CaptureSession({
         else updateScrollStatus('paused')
         return
       }
-      if (result === 'reverse' && autoScrollRef.current) {
+      if (result === 'reverse' && autoScrollRef.current && autoScrollDirectionRef.current === 'forward') {
         finishAutoScroll('检测到向上滚动，自动滚动已停止', 'paused')
         return
       }
@@ -936,6 +948,7 @@ function CaptureSession({
       while (stillActive()) {
         const plan = autoScrollPlanRef.current
         if (!plan) break
+        const mode = autoScrollDirectionRef.current
         const inFlight = capturePromiseRef.current
         if (inFlight) {
           await inFlight
@@ -950,7 +963,8 @@ function CaptureSession({
             plan.x,
             plan.y,
             pixels,
-            plan.targetPid ?? undefined
+            plan.targetPid ?? undefined,
+            mode === 'reverse'
           )
         } catch (error) {
           if (stillActive()) {
@@ -968,7 +982,7 @@ function CaptureSession({
         }
         const outcome = await captureScrollFrame({
           preferredDelta,
-          preferredDirection: 'forward',
+          preferredDirection: mode,
           // 平滑滚动动画可能还没滚完：先等收敛重抓，再判定是否真断层。
           settleRetries: 2
         })
@@ -981,7 +995,8 @@ function CaptureSession({
           result: outcome,
           before,
           after,
-          direction: stitchRef.current.lastScrollDirection
+          direction: stitchRef.current.lastScrollDirection,
+          mode
         })
         if (decision.action === 'pause') {
           if (autoScrollRef.current) {
@@ -1339,6 +1354,7 @@ function CaptureSession({
           onSave={() => void scrollSave()}
           onPin={() => void scrollPin()}
           autoScrollActive={autoScrollActive}
+          autoScrollDirection={autoScrollDirection}
           onToggleAutoScroll={toggleAutoScroll}
           previewStyle={scrollLayout.previewStyle}
           toolbarStyle={scrollLayout.toolbarStyle}

@@ -833,16 +833,18 @@ static napi_value getScrollTargetPid(napi_env env, napi_callback_info info) {
 /*
  * CGEvent 使用以主显示器左上角为原点的全局显示器逻辑坐标（DIP），
  * 与 Electron screen 的显示器 bounds 坐标一致；仅投递滚轮，不改变鼠标位置或焦点。
+ * up=false（默认）投递向下滚轮，up=true 投递向上滚轮，供向上自动采集复用同一闭环。
  */
 static napi_value sendScrollAt(napi_env env, napi_callback_info info) {
-  size_t argc = 4;
-  napi_value argv[4];
+  size_t argc = 5;
+  napi_value argv[5];
   napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
   double x = 0;
   double y = 0;
   double pixels = 0;
   int32_t targetPid = 0;
-  if (argc < 3 || argc > 4 ||
+  bool up = false;
+  if (argc < 3 || argc > 5 ||
       napi_get_value_double(env, argv[0], &x) != napi_ok ||
       napi_get_value_double(env, argv[1], &y) != napi_ok ||
       napi_get_value_double(env, argv[2], &pixels) != napi_ok ||
@@ -859,6 +861,12 @@ static napi_value sendScrollAt(napi_env env, napi_callback_info info) {
         napi_throw_type_error(env, NULL, "invalid target process id");
         return undefinedValue(env);
       }
+    }
+  }
+  if (argc == 5) {
+    napi_valuetype upType;
+    if (napi_typeof(env, argv[4], &upType) == napi_ok && upType == napi_boolean) {
+      napi_get_value_bool(env, argv[4], &up);
     }
   }
 
@@ -882,8 +890,10 @@ static napi_value sendScrollAt(napi_env env, napi_callback_info info) {
     }
   }
 
+  // Quartz 约定：delta < 0 向下（内容上移），delta > 0 向上（内容下移）。
+  const int32_t delta = (int32_t)lround(pixels);
   CGEventRef scroll = CGEventCreateScrollWheelEvent(
-      NULL, kCGScrollEventUnitPixel, 1, -(int32_t)lround(pixels));
+      NULL, kCGScrollEventUnitPixel, 1, up ? delta : -delta);
   if (scroll == NULL) {
     napi_throw_error(env, NULL, "无法创建 macOS 滚轮事件");
     return undefinedValue(env);

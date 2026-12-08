@@ -32,8 +32,8 @@ interface MacNativeAddon {
     width: number,
     height: number
   ) => Promise<Buffer>
-  /** true 仅表示系统滚轮事件已提交，目标是否滚动由后续截图帧确认。 */
-  sendScrollAt?: (x: number, y: number, pixels: number, targetPid?: number) => boolean
+  /** true 仅表示系统滚轮事件已提交，目标是否滚动由后续截图帧确认；up=true 投递向上滚轮。 */
+  sendScrollAt?: (x: number, y: number, pixels: number, targetPid?: number, up?: boolean) => boolean
   /** 监听全局真实滚轮，仅读方向，不改变/拦截事件。 */
   startScrollMonitor?: () => boolean
   stopScrollMonitor?: () => void
@@ -70,17 +70,18 @@ export function hasMacNativeAddon(): boolean {
   return loadMacNativeAddon() !== null
 }
 
-/** 在全局显示器逻辑坐标（DIP）投递向下滚轮；未投递时必须抛错。 */
+/** 在全局显示器逻辑坐标（DIP）投递滚轮（默认向下，up=true 向上）；未投递时必须抛错。 */
 export function sendMacScrollAt(
   x: number,
   y: number,
   pixels: number,
-  targetPid?: number
+  targetPid?: number,
+  up = false
 ): void {
   if (process.platform !== 'darwin') throw new Error('自动滚动截图仅支持 macOS')
   const sendScroll = loadMacNativeAddon()?.sendScrollAt
   if (typeof sendScroll !== 'function') throw new Error('macOS 原生滚动组件不可用，请重新构建原生组件')
-  if (sendScroll(x, y, pixels, targetPid) !== true) throw new Error('macOS 滚轮事件未成功提交')
+  if (sendScroll(x, y, pixels, targetPid, up) !== true) throw new Error('macOS 滚轮事件未成功提交')
 }
 
 /** 启动只读滚轮监听；旧组件/无权限时返回 false，手动拼接退回无方向证据。 */

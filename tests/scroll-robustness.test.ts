@@ -295,6 +295,28 @@ describe('慢速滚动与静止噪声', () => {
   })
 })
 
+describe('向上自动采集闭环', () => {
+  it('带步长先验逐帧向顶部扩展，长图逐像素完整且底栏只一份', () => {
+    const fake = installFakeDocument()
+    const e = new StitchEngine()
+    const offsets = [120, 90, 60, 30, 0]
+    for (const offset of offsets) {
+      expect(
+        e.appendFrame(chatFrame(offset), 30, null, 'reverse'),
+        `位移 ${offset}`
+      ).not.toBe('no-overlap')
+    }
+    expect(e.outputHeight).toBe(H + 120)
+    e.exportLong()
+    const ideal = makeFrame(W, H + 120, (y) =>
+      y < H + 120 - BAR ? contentSeed(y) : 0x334400 + (y - (H + 120 - BAR))
+    )
+    ideal.data.set(chatFrame(0).data.subarray((H - BAR) * W * 4), (H + 120 - BAR) * W * 4)
+    expect(fake.created[0].pixels).toEqual(ideal.data)
+    fake.restore()
+  })
+})
+
 describe('固定栏漏检后确认的追溯修复', () => {
   it('首对帧因栏内动画漏检、后续确认后，长图仍逐像素完整', () => {
     const fake = installFakeDocument()
