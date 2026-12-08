@@ -626,7 +626,8 @@ function CaptureSession({
       generation: number,
       cropped: boolean,
       preferredDelta: number | null,
-      preferredDirection: 'forward' | 'reverse' | null
+      preferredDirection: 'forward' | 'reverse' | null,
+      preferMinimalDelta = false
     ): Promise<AppendFrameResult | null> => {
       const imageData = cropped
         ? await decodeRegionFrame(dataURL, region.width, region.height)
@@ -642,7 +643,8 @@ function CaptureSession({
         imageData,
         preferredDelta,
         alternateDelta,
-        preferredDirection
+        preferredDirection,
+        preferMinimalDelta
       )
       if (result === 'added') syncStitchState()
       return result
@@ -773,13 +775,24 @@ function CaptureSession({
    * 只采集选区帧：macOS 原生窗口下方 ROI 优先，旧组件自动回退干净全屏帧。
    * 暂停期间自动降级为「恢复探测」：仍抓帧判断用户是否回到中断处，但不改写长图。
    * force 仅供导出前使用：忽略导出锁，保证长图包含按下快捷键瞬间的画面。
+   * settleRetries：断层时先等待平滑滚动动画收敛再重抓，避免把「动画没滚完」
+   * 误判为「滚动过快」；重试耗尽仍断层才交给状态机暂停。
    */
   const captureScrollFrame = useCallback(
     (
-      force = false,
-      preferredDelta: number | null = null,
-      preferredDirection: 'forward' | 'reverse' | null = null
+      options: {
+        force?: boolean
+        preferredDelta?: number | null
+        preferredDirection?: 'forward' | 'reverse' | null
+        settleRetries?: number
+      } = {}
     ): Promise<ScrollCaptureOutcome> => {
+      const {
+        force = false,
+        preferredDelta = null,
+        preferredDirection = null,
+        settleRetries = 0
+      } = options
       const active = capturePromiseRef.current
       if (active) return active
       if (
@@ -799,44 +812,56 @@ function CaptureSession({
           if (!auto) updateScrollStatus('capturing')
         }
         try {
-          const frame = await window.snip.grabScrollRegion(
-            init.frame.displayId,
-            init.frame.capturedAt,
-            regionPhysical
-          )
-          let directionHint = preferredDirection
-          // 暂停恢复不绑定当前滚轮方向：用户可能向上或向下回到断层，
-          // 由拼接器双向寻找唯一可信接缝，避免反向回滚永远对不上。
-          if (directionHint === null && !probe) {
-            try {
-              const latest = await window.snip.getScrollDirection()
-              if (latest.sequence < scrollDirectionSequenceRef.current) {
-                // 原生监听被重建，旧序号与旧方向都不能继续复用。
-                scrollDirectionSequenceRef.current = latest.sequence
-                scrollDirectionHintRef.current = null
-                scrollDirectionHintAtRef.current = 0
+          // 单次「抓帧 → 方向证据 → 追加」；重试与首次共用同一先验，不重复逻辑。
+          const attempt = async (): Promise<AppendFrameResult | null> => {
+            const frame = await window.snip.grabScrollRegion(
+              init.frame.displayId,
+              init.frame.capturedAt,
+              regionPhysical
+            )
+            let directionHint = preferredDirection
+            // 暂停恢复不绑定当前滚轮方向：用户可能向上或向下回到断层，
+            // 由拼接器双向寻找唯一可信接缝，避免反向回滚永远对不上。
+            if (directionHint === null && !probe) {
+              try {
+                const latest = await window.snip.getScrollDirection()
+                if (latest.sequence < scrollDirectionSequenceRef.current) {
+                  // 原生监听被重建，旧序号与旧方向都不能继续复用。
+                  scrollDirectionSequenceRef.current = latest.sequence
+                  scrollDirectionHintRef.current = null
+                  scrollDirectionHintAtRef.current = 0
+                }
+                if (latest.sequence > scrollDirectionSequenceRef.current) {
+                  scrollDirectionSequenceRef.current = latest.sequence
+                  scrollDirectionHintRef.current = latest.direction
+                  scrollDirectionHintAtRef.current = Date.now()
+                }
+                if (Date.now() - scrollDirectionHintAtRef.current <= SCROLL_DIRECTION_HINT_TTL_MS) {
+                  directionHint = scrollDirectionHintRef.current
+                }
+              } catch {
+                // 旧 preload / 无监听权限时没有方向证据，拼接器会拒绝歧义候选。
+                directionHint = null
               }
-              if (latest.sequence > scrollDirectionSequenceRef.current) {
-                scrollDirectionSequenceRef.current = latest.sequence
-                scrollDirectionHintRef.current = latest.direction
-                scrollDirectionHintAtRef.current = Date.now()
-              }
-              if (Date.now() - scrollDirectionHintAtRef.current <= SCROLL_DIRECTION_HINT_TTL_MS) {
-                directionHint = scrollDirectionHintRef.current
-              }
-            } catch {
-              // 旧 preload / 无监听权限时没有方向证据，拼接器会拒绝歧义候选。
-              directionHint = null
             }
+            return await appendScrollFrame(
+              frame.dataURL,
+              regionPhysical,
+              generation,
+              frame.cropped,
+              preferredDelta,
+              directionHint,
+              // 暂停恢复探测：用户正滚回断点附近，用最小位移假设仲裁
+              // 重复模板的多候选，保证向上回滚也能恢复续采。
+              probe
+            )
           }
-          const result = await appendScrollFrame(
-            frame.dataURL,
-            regionPhysical,
-            generation,
-            frame.cropped,
-            preferredDelta,
-            directionHint
-          )
+          let result = await attempt()
+          for (let retry = 0; retry < settleRetries && result === 'no-overlap'; retry++) {
+            await new Promise((resolve) => window.setTimeout(resolve, AUTO_SCROLL_SETTLE_MS))
+            if (scrollGenerationRef.current !== generation) return null
+            result = await attempt()
+          }
           if (result !== null) settleScrollStatus(result)
           return result
         } catch (error) {
@@ -941,7 +966,12 @@ function CaptureSession({
           outputHeight: stitchRef.current.outputHeight,
           frameCount: stitchRef.current.frameCount
         }
-        const outcome = await captureScrollFrame(false, preferredDelta, 'forward')
+        const outcome = await captureScrollFrame({
+          preferredDelta,
+          preferredDirection: 'forward',
+          // 平滑滚动动画可能还没滚完：先等收敛重抓，再判定是否真断层。
+          settleRetries: 2
+        })
         if (!stillActive()) break
         const after = {
           outputHeight: stitchRef.current.outputHeight,
@@ -1000,7 +1030,7 @@ function CaptureSession({
     if (autoScrollRef.current) finishAutoScroll(null, 'waiting')
     exportingRef.current = true
     setExporting(true)
-    await captureScrollFrame(true)
+    await captureScrollFrame({ force: true, settleRetries: 1 })
     if (stitchRef.current.frameCount === 0) return null
     return stitchRef.current.exportLong()
   }, [captureScrollFrame, finishAutoScroll])

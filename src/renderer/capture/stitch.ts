@@ -1,9 +1,14 @@
 /**
- * 滚动长截图拼接引擎。
+ * 滚动长截图拼接引擎。三条核心原则：
+ * 1. 像素证据高于一切先验：滚轮步长只用于多候选歧义仲裁，绝不否决
+ *    逐像素证明的真实位移（平滑滚动动画未收敛时实际位移常小于步长）。
+ * 2. 固定栏（导航/输入栏）不参与滚动坐标系：检测容忍光标等稀疏动态像素，
+ *    配置逐帧对跟随，漏检后确认时追溯修复已追加条带，不产生横带也不丢行。
+ * 3. 无可信重叠绝不硬拼：返回 no-overlap 由上层暂停/恢复探测，保证长图
+ *    内容完整、不重复、不断层。
  *
- * 自动采集不能依赖逐行像素完全相等：光标、文本抗锯齿、视频和固定导航栏都会
- * 让严格哈希失效。这里保留行哈希作为调试/单测 API，实际追加使用稀疏像素采样、
- * 顶部固定区域规避和容错评分寻找相邻帧重叠。
+ * 自动采集不能依赖逐行像素完全相等：光标、文本抗锯齿、视频都会让严格哈希
+ * 失效。行哈希保留作快速通道与调试/单测 API，容错通道用亮度 profile 评分。
  */
 import type { Rect } from '@shared/types'
 
@@ -18,6 +23,10 @@ const PROFILE_ROW_STEP = 3
 const MIN_SCROLL_ROWS = 6
 const MAX_ALIGNMENT_SCORE = 18
 const MIN_ALIGNMENT_COVERAGE = 0.68
+// 容错通道允许 1px 起的微小位移（慢滑不应暂停）；但小于 MIN_SCROLL_ROWS
+// 的候选与噪声难区分，必须近乎完美的像素证据才采纳。
+const TINY_DELTA_SCORE_LIMIT = MAX_ALIGNMENT_SCORE / 2
+const TINY_DELTA_COVERAGE_LIMIT = 0.92
 const MIN_FEATURE_TEXTURE = 1.5
 const MATCHED_FEATURE_DIFFERENCE = 12
 const MIN_BOTTOM_FIXED_ROWS = 3
@@ -25,6 +34,10 @@ const MAX_BOTTOM_FIXED_RATIO = 0.25
 const MAX_BOTTOM_FIXED_ROW_DIFFERENCE = 2.5
 const MAX_FIXED_PIXEL_DIFFERENCE = 12
 const FIXED_EDGE_CONTRAST = 14
+// 固定栏里允许少量“离群像素”（闪烁光标、未读徽标）；但整片区域都在缓慢
+// 变化（滚动条、进度条）时软匹配行占比过高，不能误认为固定栏。
+const FIXED_OUTLIER_PIXEL_RATIO = 0.01
+const MAX_SOFT_FIXED_ROW_RATIO = 0.2
 
 export type AppendFrameResult = 'added' | 'duplicate' | 'no-overlap' | 'reverse'
 
@@ -189,18 +202,35 @@ function rowDifference(prev: ImageData, prevY: number, next: ImageData, nextY: n
   return channels === 0 ? 255 : difference / channels
 }
 
-/** 固定边缘是屏幕位置未动的 *全部* 像素，不可用全行平均稀释掉窄消息。 */
-function fixedRowMatches(prev: ImageData, next: ImageData, y: number): boolean {
+/** 固定边缘行匹配分级：exact=全部像素静止；soft=仅少量离群像素；none=随内容移动。 */
+type FixedRowMatch = 'exact' | 'soft' | 'none'
+
+/**
+ * 固定边缘是屏幕位置未动的像素，不可用全行平均稀释掉窄消息。
+ * 输入栏里的闪烁光标/徽标只占几个像素，允许它们作为离群点存在，
+ * 否则一个光标就能让整条固定栏漏检，进而被反复盖进长图遮挡正文。
+ */
+function classifyFixedRow(prev: ImageData, next: ImageData, y: number): FixedRowMatch {
+  const outlierBudget = Math.max(4, Math.floor(prev.width * FIXED_OUTLIER_PIXEL_RATIO))
+  let outliers = 0
   let difference = 0
+  let inlierChannels = 0
   for (let x = 0; x < prev.width; x++) {
     const i = (y * prev.width + x) * 4
+    let pixelOutlier = false
     for (let channel = 0; channel < 3; channel++) {
       const delta = Math.abs(prev.data[i + channel] - next.data[i + channel])
-      if (delta > MAX_FIXED_PIXEL_DIFFERENCE) return false
-      difference += delta
+      if (delta > MAX_FIXED_PIXEL_DIFFERENCE) pixelOutlier = true
+      else {
+        difference += delta
+        inlierChannels++
+      }
     }
+    if (pixelOutlier && ++outliers > outlierBudget) return 'none'
   }
-  return difference / (prev.width * 3) <= MAX_BOTTOM_FIXED_ROW_DIFFERENCE
+  if (inlierChannels === 0) return 'none'
+  if (difference / inlierChannels > MAX_BOTTOM_FIXED_ROW_DIFFERENCE) return 'none'
+  return outliers === 0 ? 'exact' : 'soft'
 }
 
 /**
@@ -242,39 +272,40 @@ function hasFixedEdgeEvidence(frame: ImageData, first: number, last: number): bo
 }
 
 /**
- * 检测相邻帧中保持在视口底部原位的连续区域（状态栏、横向滚动条、固定页脚等）。
+ * 从视口顶/底边缘向内扫描连续固定区域（导航栏、表头、输入栏、状态栏）。
  * 该区域不能随每一帧重复追加，否则会在长图中形成横带并遮断正文。
+ * 只在区域本身有图标/线条证据时才裁掉，避免把大片纯色留白误判为固定栏。
  */
-export function findBottomFixedRows(prev: ImageData, next: ImageData): number {
+function findFixedEdgeRows(prev: ImageData, next: ImageData, edge: 'top' | 'bottom'): number {
   if (prev.width !== next.width || prev.height !== next.height) return 0
   const maxRows = Math.min(
     Math.floor(prev.height * MAX_BOTTOM_FIXED_RATIO),
     Math.max(0, prev.height - MIN_OVERLAP_ROWS)
   )
   let rows = 0
-  for (let offset = 1; offset <= maxRows; offset++) {
-    const y = prev.height - offset
-    if (!fixedRowMatches(prev, next, y)) break
+  let softRows = 0
+  for (let offset = 0; offset < maxRows; offset++) {
+    const y = edge === 'top' ? offset : prev.height - 1 - offset
+    const match = classifyFixedRow(prev, next, y)
+    if (match === 'none') break
     rows++
+    if (match === 'soft') softRows++
   }
-  return rows >= MIN_BOTTOM_FIXED_ROWS && hasFixedEdgeEvidence(prev, prev.height - rows, prev.height)
-    ? rows
-    : 0
+  if (rows < MIN_BOTTOM_FIXED_ROWS) return 0
+  if (softRows > Math.max(1, Math.floor(rows * MAX_SOFT_FIXED_ROW_RATIO))) return 0
+  const first = edge === 'top' ? 0 : prev.height - rows
+  const last = edge === 'top' ? rows : prev.height
+  return hasFixedEdgeEvidence(prev, first, last) ? rows : 0
+}
+
+/** 检测相邻帧中保持在视口底部原位的连续区域（状态栏、输入栏、固定页脚等）。 */
+export function findBottomFixedRows(prev: ImageData, next: ImageData): number {
+  return findFixedEdgeRows(prev, next, 'bottom')
 }
 
 /** 检测保持在视口顶部原位的连续固定区域（导航栏、表头等）。 */
 export function findTopFixedRows(prev: ImageData, next: ImageData): number {
-  if (prev.width !== next.width || prev.height !== next.height) return 0
-  const maxRows = Math.min(
-    Math.floor(prev.height * MAX_BOTTOM_FIXED_RATIO),
-    Math.max(0, prev.height - MIN_OVERLAP_ROWS)
-  )
-  let rows = 0
-  for (let y = 0; y < maxRows; y++) {
-    if (!fixedRowMatches(prev, next, y)) break
-    rows++
-  }
-  return rows >= MIN_BOTTOM_FIXED_ROWS && hasFixedEdgeEvidence(prev, 0, rows) ? rows : 0
+  return findFixedEdgeRows(prev, next, 'top')
 }
 
 interface FrameProfile {
@@ -428,15 +459,19 @@ function preferredRankScore(delta: number, preferredDeltas: number[]): number {
 function betterAlignment(
   candidate: ScrollAlignment,
   current: ScrollAlignment | null,
-  preferredDeltas: number[]
+  preferredDeltas: number[],
+  preferMinimalDelta = false
 ): boolean {
   if (!current) return true
-  const candidatePenalty =
-    preferredDeltas.length === 0 ? 0 : Math.abs(candidate.delta - preferredDeltas[0]) * 0.015
-  const currentPenalty =
-    preferredDeltas.length === 0 ? 0 : Math.abs(current.delta - preferredDeltas[0]) * 0.015
-  const candidateScore = candidate.score + (1 - candidate.coverage) * 25 + candidatePenalty
-  const currentScore = current.score + (1 - current.coverage) * 25 + currentPenalty
+  // 恢复探测假设用户正在滚回断点附近：位移越小越可信；
+  // 正常模式则优先相信物理像素步长先验。
+  const penaltyOf = (alignment: ScrollAlignment): number => {
+    if (preferMinimalDelta) return alignment.delta * 0.015
+    if (preferredDeltas.length === 0) return 0
+    return Math.abs(alignment.delta - preferredDeltas[0]) * 0.015
+  }
+  const candidateScore = candidate.score + (1 - candidate.coverage) * 25 + penaltyOf(candidate)
+  const currentScore = current.score + (1 - current.coverage) * 25 + penaltyOf(current)
   return candidateScore < currentScore - 0.05
 }
 
@@ -448,7 +483,8 @@ function findDirectionalAlignment(
   direction: 'forward' | 'reverse',
   preferredDeltas: number[],
   topFixedRows: number,
-  bottomFixedRows: number
+  bottomFixedRows: number,
+  preferMinimalDelta = false
 ): ScrollAlignment | null {
   const prevHeight = prevFrame.height - topFixedRows - bottomFixedRows
   const nextHeight = nextFrame.height - topFixedRows - bottomFixedRows
@@ -457,10 +493,8 @@ function findDirectionalAlignment(
   if (maxOverlap < minOverlap) return null
   let best: ScrollAlignment | null = null
 
-  for (let overlap = maxOverlap - MIN_SCROLL_ROWS; overlap >= minOverlap; overlap--) {
+  for (let overlap = maxOverlap - 1; overlap >= minOverlap; overlap--) {
     const delta = Math.max(0, (direction === 'forward' ? prevHeight : nextHeight) - overlap)
-    // 自动滚轮有明确步长时，不允许“空白行恰好相似”的候选把接缝移到别处。
-    if (!withinPreferredDelta(delta, preferredDeltas)) continue
     const measured = alignmentScore(
       prevFrame,
       nextFrame,
@@ -471,6 +505,13 @@ function findDirectionalAlignment(
       topFixedRows,
       bottomFixedRows
     )
+    // 滚轮步长先验只用于歧义仲裁，不做硬否决：平滑滚动动画未收敛时
+    // 真实位移常小于步长，硬否决会把接缝推向容差内的错误候选。
+    // 容差外候选与微小位移候选都必须像素证据近乎完美才允许采纳。
+    const withinPrior = withinPreferredDelta(delta, preferredDeltas)
+    const strictEvidence = !withinPrior || delta < MIN_SCROLL_ROWS
+    const scoreLimit = strictEvidence ? TINY_DELTA_SCORE_LIMIT : MAX_ALIGNMENT_SCORE
+    const coverageLimit = strictEvidence ? TINY_DELTA_COVERAGE_LIMIT : MIN_ALIGNMENT_COVERAGE
     const candidate: ScrollAlignment = {
       overlap,
       delta,
@@ -482,9 +523,9 @@ function findDirectionalAlignment(
     }
     if (
       measured.information >= 1 &&
-      measured.coverage >= MIN_ALIGNMENT_COVERAGE &&
-      measured.score <= MAX_ALIGNMENT_SCORE &&
-      betterAlignment(candidate, best, preferredDeltas)
+      measured.coverage >= coverageLimit &&
+      measured.score <= scoreLimit &&
+      betterAlignment(candidate, best, preferredDeltas, preferMinimalDelta)
     ) {
       best = candidate
     }
@@ -505,7 +546,8 @@ export function findScrollAlignment(
   next: ImageData,
   preferredDelta: number | null = null,
   alternateDelta: number | null = null,
-  preferredDirection: 'forward' | 'reverse' | null = null
+  preferredDirection: 'forward' | 'reverse' | null = null,
+  preferMinimalDelta = false
 ): ScrollAlignment | null {
   const preferredDeltas = normalizedPreferredDeltas(preferredDelta, alternateDelta)
   if (prev.width !== next.width) return null
@@ -542,7 +584,8 @@ export function findScrollAlignment(
     preferredDeltas,
     preferredDirection,
     0,
-    0
+    0,
+    preferMinimalDelta
   )
   const topFixedRows = findTopFixedRows(prev, next)
   const bottomFixedRows = findBottomFixedRows(prev, next)
@@ -556,7 +599,8 @@ export function findScrollAlignment(
     preferredDeltas,
     preferredDirection,
     topFixedRows,
-    bottomFixedRows
+    bottomFixedRows,
+    preferMinimalDelta
   )
   if (!withoutFixedEdges) return regular
   if (!regular) return withoutFixedEdges
@@ -576,7 +620,8 @@ function findScrollAlignmentWithFixedEdges(
   preferredDeltas: number[],
   preferredDirection: 'forward' | 'reverse' | null,
   topFixedRows: number,
-  bottomFixedRows: number
+  bottomFixedRows: number,
+  preferMinimalDelta = false
 ): ScrollAlignment | null {
   const prevScrollableHeight = prev.height - topFixedRows - bottomFixedRows
   const nextScrollableHeight = next.height - topFixedRows - bottomFixedRows
@@ -637,10 +682,20 @@ function findScrollAlignmentWithFixedEdges(
     // 纯空白行形成的唯一候选没有内容证据；手动模式必须暂停，
     // 自动模式则继续用已知滚轮步长尝试容错对齐。
     if (!hasEvidence && preferredDeltas.length === 0) return null
-    // 唯一严格候选也必须与滚轮步长一致；否则可能是重复行造成的假接缝。
-    if (hasEvidence && withinPreferredDelta(only.delta, preferredDeltas)) return only
+    // 唯一严格候选是逐像素级别的位移证明：只要有内容证据就直接采纳。
+    // 步长先验仅在多候选时用于歧义仲裁，不能否决真实位移。
+    if (hasEvidence) return only
   }
   if (strictMatches.length > 1) {
+    // 恢复探测：用户正滚回断点附近，真实位移必小。重复模板产生多个
+    // 像素级候选时取最小位移，避免缺方向证据而永久暂停。
+    if (preferMinimalDelta) {
+      const ranked = [...strictMatches].sort((a, b) => a.delta - b.delta)
+      const runnerUp = ranked[1]
+      if (!runnerUp || runnerUp.delta - ranked[0].delta > Math.max(4, ranked[0].delta * 0.5)) {
+        return ranked[0]
+      }
+    }
     // 完全重复的消息/卡片可能在 24、48、72px 等多个位置同分；同一组画面
     // 也可能同时匹配“向下”和“向上”两个方向。没有滚轮方向证据时，
     // 绝不能猜方向并把内容重复追加到另一侧。
@@ -680,7 +735,8 @@ function findScrollAlignmentWithFixedEdges(
     'forward',
     preferredDeltas,
     topFixedRows,
-    bottomFixedRows
+    bottomFixedRows,
+    preferMinimalDelta
   )
   const reverse = findDirectionalAlignment(
     prev,
@@ -690,7 +746,8 @@ function findScrollAlignmentWithFixedEdges(
     'reverse',
     preferredDeltas,
     topFixedRows,
-    bottomFixedRows
+    bottomFixedRows,
+    preferMinimalDelta
   )
   if (preferredDirection === 'forward') return forward
   if (preferredDirection === 'reverse') return reverse
@@ -698,6 +755,11 @@ function findScrollAlignmentWithFixedEdges(
   if (!forward) return reverse
   const forwardQuality = forward.score + (1 - forward.coverage) * 25
   const reverseQuality = reverse.score + (1 - reverse.coverage) * 25
+  // 恢复探测且正反证据相当：重复模板下质量分无法区分方向，
+  // 改用最小位移假设仲裁，否则向上回滚会被误判向下而永远不恢复。
+  if (preferMinimalDelta && Math.abs(forwardQuality - reverseQuality) <= 2) {
+    return forward.delta <= reverse.delta ? forward : reverse
+  }
   return reverseQuality + 1 < forwardQuality ? reverse : forward
 }
 
@@ -748,6 +810,89 @@ export async function decodeRegionFrame(
   if (!ctx) throw new Error('无法创建选区帧画布')
   ctx.drawImage(img, 0, 0)
   return ctx.getImageData(0, 0, width, height)
+}
+
+/**
+ * 静止页面的抓帧噪声（抗锯齿/压缩抖动）应判 duplicate 而非断层：
+ * 变化像素占比与平均误差都极小 ⇒ 没有发生滚动。真实微小位移会
+ * 改变全部墨水边缘像素，占比远超阈值，不会被误吞；被误吞的极稀疏
+ * 内容也会随位移累积超过阈值后正常续采，不丢行。
+ */
+function framesNearIdentical(prev: ImageData, next: ImageData): boolean {
+  if (prev.width !== next.width || prev.height !== next.height) return false
+  let changed = 0
+  let sampled = 0
+  let difference = 0
+  for (let y = 0; y < prev.height; y++) {
+    // 棋盘采样：奇偶行错开，保证单列/单行的真实变化不会被采样缝隙漏掉。
+    for (let x = y % 2; x < prev.width; x += 2) {
+      const i = (y * prev.width + x) * 4
+      let pixelChanged = false
+      for (let channel = 0; channel < 3; channel++) {
+        const delta = Math.abs(prev.data[i + channel] - next.data[i + channel])
+        difference += delta
+        if (delta > 12) pixelChanged = true
+      }
+      if (pixelChanged) changed++
+      sampled++
+    }
+  }
+  return sampled > 0 && changed / sampled <= 0.005 && difference / (sampled * 3) <= 1.5
+}
+
+/**
+ * 虚拟化列表/布局跳变的未渲染占位签名：新增区域几乎全是同色空白，
+ * 且墨水集中在一个窄而高的孤立岛（悬空的附件缩略图）。真实新内容
+ * （气泡、正文）的墨水横跨大部分宽度；纯空白间隔则没有墨水岛。
+ * 三个条件同时成立才拒绝，避免误伤真实内容。
+ */
+function isPlaceholderStrip(frame: ImageData, sourceTop: number, sourceBottom: number): boolean {
+  const rows = sourceBottom - sourceTop
+  if (rows < 24) return false
+  const { width, data } = frame
+  const step = Math.max(1, Math.floor(width / 96))
+  const counts = new Map<number, number>()
+  let sampled = 0
+  for (let y = sourceTop; y < sourceBottom; y += 2) {
+    for (let x = 0; x < width; x += step) {
+      const i = (y * width + x) * 4
+      const key = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2]
+      counts.set(key, (counts.get(key) ?? 0) + 1)
+      sampled++
+    }
+  }
+  let background = 0xffffff
+  let backgroundCount = -1
+  for (const [key, count] of counts) {
+    if (count > backgroundCount) {
+      background = key
+      backgroundCount = count
+    }
+  }
+  // 空白占比不足 80%：是正常图文内容，不是占位。
+  if (sampled === 0 || backgroundCount / sampled < 0.8) return false
+  const bgR = (background >> 16) & 0xff
+  const bgG = (background >> 8) & 0xff
+  const bgB = background & 0xff
+  const columnInk = new Uint8Array(width)
+  let inkRows = 0
+  for (let y = sourceTop; y < sourceBottom; y++) {
+    let rowInk = false
+    for (let x = 0; x < width; x++) {
+      const i = (y * width + x) * 4
+      if (
+        Math.abs(data[i] - bgR) + Math.abs(data[i + 1] - bgG) + Math.abs(data[i + 2] - bgB) >
+        30
+      ) {
+        columnInk[x] = 1
+        rowInk = true
+      }
+    }
+    if (rowInk) inkRows++
+  }
+  let inkColumns = 0
+  for (let x = 0; x < width; x++) inkColumns += columnInk[x]
+  return inkRows >= rows * 0.5 && inkColumns <= width * 0.35
 }
 
 export class StitchEngine {
@@ -850,16 +995,81 @@ export class StitchEngine {
   }
 
   /**
+   * 固定栏配置跟随每一帧对的真实检测：栏可能在会话中途出现/消失
+   * （自动隐藏工具栏、滚动到底才出现的输入栏）。首对帧确立文档原点
+   * 并裁剪首帧；之后若底栏被确认增长，追溯修复已追加的条带，
+   * 保证长图不产生横带也不丢正文行。
+   */
+  private updateFixedEdges(
+    match: ScrollAlignment,
+    initialFrame: ImageData,
+    frame: ImageData
+  ): void {
+    if (!this.fixedEdgesConfigured) {
+      this.configureFixedEdges(match, initialFrame)
+      return
+    }
+    const previousBottom = this.bottomFixedRows
+    this.topFixedRows = Math.max(0, Math.min(match.topFixedRows, frame.height - 1))
+    this.bottomFixedRows = Math.max(
+      0,
+      Math.min(match.bottomFixedRows, frame.height - this.topFixedRows - 1)
+    )
+    if (this.bottomFixedRows > previousBottom) {
+      this.repairBottomGrowth(previousBottom, frame)
+    }
+  }
+
+  /**
+   * 底栏在早期帧对被漏检（如光标闪烁）、后续才确认时的追溯修复：
+   * 按旧配置追加的条带尾部混入了底栏像素，且下一条带因覆盖被虚增
+   * 而跳过了等量正文。条带保存着完整帧数据，因此可以原地裁掉尾部
+   * 底栏、把下一条带的顶部扩展回被跳过的正文，文档坐标同步收缩。
+   * 条带尾部本来就是正文（输入栏中途才出现）时保持原样，避免误裁。
+   */
+  private repairBottomGrowth(previousBottom: number, frame: ImageData): void {
+    const growth = this.bottomFixedRows - previousBottom
+    let fill = 0
+    let trimmedLast = false
+    for (const strip of this.strips) {
+      if (fill > 0) {
+        strip.sourceTop -= fill
+        strip.documentTop -= fill
+        fill = 0
+      }
+      trimmedLast =
+        strip.sourceBottom === strip.data.height - previousBottom &&
+        this.endsWithFixedBar(strip.data, frame)
+      if (trimmedLast) {
+        strip.sourceBottom -= growth
+        fill = growth
+      }
+    }
+    if (trimmedLast) this.contentBottom -= growth
+  }
+
+  /** 条带所属帧的尾部是否就是当前确认的固定底栏（容忍光标等稀疏像素）。 */
+  private endsWithFixedBar(stripFrame: ImageData, frame: ImageData): boolean {
+    for (let y = frame.height - this.bottomFixedRows; y < frame.height; y++) {
+      if (classifyFixedRow(stripFrame, frame, y) === 'none') return false
+    }
+    return true
+  }
+
+  /**
    * preferredDelta 来自自动滚轮的已知步长（物理像素），alternateDelta 为
    * Retina 下可能的 DIP 步长，preferredDirection 来自滚轮/自动滚动方向。
    * 手动模式不传方向或步长；重复内容同时匹配正反方向时宁可暂停，
    * 也不能猜一个方向把内容重复追加到另一侧。
+   * preferMinimalDelta 仅供暂停恢复探测：用户正滚回断点附近，
+   * 以最小位移假设仲裁重复模板的多候选，保证向上回滚能恢复。
    */
   appendFrame(
     frame: ImageData,
     preferredDelta: number | null = null,
     alternateDelta: number | null = null,
-    preferredDirection: 'forward' | 'reverse' | null = null
+    preferredDirection: 'forward' | 'reverse' | null = null,
+    preferMinimalDelta = false
   ): AppendFrameResult {
     const last = this.lastCaptured
     if (!last) {
@@ -871,12 +1081,18 @@ export class StitchEngine {
       this.acceptedFrames = 1
       return 'added'
     }
+    // 静止页面的抓帧噪声：不暂停、不追加，仅更新参照帧。
+    if (framesNearIdentical(last.data, frame)) {
+      this.lastCaptured = { data: frame, documentTop: last.documentTop }
+      return 'duplicate'
+    }
     const match = findScrollAlignment(
       last.data,
       frame,
       preferredDelta,
       alternateDelta,
-      preferredDirection
+      preferredDirection,
+      preferMinimalDelta
     )
     if (!match) return 'no-overlap'
     if (match.delta === 0) {
@@ -884,7 +1100,7 @@ export class StitchEngine {
       return 'duplicate'
     }
 
-    this.configureFixedEdges(match, last.data)
+    this.updateFixedEdges(match, last.data, frame)
     const contentSourceTop = this.topFixedRows
     const contentSourceBottom = frame.height - this.bottomFixedRows
     const contentHeight = contentSourceBottom - contentSourceTop
@@ -894,35 +1110,49 @@ export class StitchEngine {
       last.documentTop + (match.direction === 'forward' ? match.delta : -match.delta)
     const visibleTop = nextDocumentTop
     const visibleBottom = nextDocumentTop + contentHeight
+    // 先算出即将写入的顶/底新条带，占位校验通过后才提交，
+    // 保证被拒绝的帧不会污染参照帧与长图。
+    const topStrip =
+      visibleTop < this.contentTop
+        ? {
+            sourceTop: contentSourceTop,
+            sourceBottom: contentSourceTop + (Math.min(visibleBottom, this.contentTop) - visibleTop),
+            documentTop: visibleTop
+          }
+        : null
+    const bottomStrip =
+      visibleBottom > this.contentBottom
+        ? {
+            sourceTop: contentSourceTop + (Math.max(visibleTop, this.contentBottom) - visibleTop),
+            sourceBottom: contentSourceBottom,
+            documentTop: Math.max(visibleTop, this.contentBottom)
+          }
+        : null
+    if (
+      (topStrip &&
+        topStrip.sourceBottom > topStrip.sourceTop &&
+        isPlaceholderStrip(frame, topStrip.sourceTop, topStrip.sourceBottom)) ||
+      (bottomStrip &&
+        bottomStrip.sourceBottom > bottomStrip.sourceTop &&
+        isPlaceholderStrip(frame, bottomStrip.sourceTop, bottomStrip.sourceBottom))
+    ) {
+      // 重叠区真实但新增区是未渲染占位：追加会把空白 bake 进长图并
+      // 跳过真实正文。整帧拒绝、参照不动，等恢复探测拿真实帧续采。
+      return 'no-overlap'
+    }
     let addedTop = false
     let addedBottom = false
 
-    if (visibleTop < this.contentTop) {
-      const uncoveredBottom = Math.min(visibleBottom, this.contentTop)
-      if (uncoveredBottom > visibleTop) {
-        this.strips.unshift({
-          data: frame,
-          sourceTop: contentSourceTop,
-          sourceBottom: contentSourceTop + (uncoveredBottom - visibleTop),
-          documentTop: visibleTop
-        })
-        this.contentTop = visibleTop
-        addedTop = true
-      }
+    if (topStrip && topStrip.sourceBottom > topStrip.sourceTop) {
+      this.strips.unshift({ data: frame, ...topStrip })
+      this.contentTop = visibleTop
+      addedTop = true
     }
 
-    if (visibleBottom > this.contentBottom) {
-      const uncoveredTop = Math.max(visibleTop, this.contentBottom)
-      if (visibleBottom > uncoveredTop) {
-        this.strips.push({
-          data: frame,
-          sourceTop: contentSourceTop + (uncoveredTop - visibleTop),
-          sourceBottom: contentSourceBottom,
-          documentTop: uncoveredTop
-        })
-        this.contentBottom = visibleBottom
-        addedBottom = true
-      }
+    if (bottomStrip && bottomStrip.sourceBottom > bottomStrip.sourceTop) {
+      this.strips.push({ data: frame, ...bottomStrip })
+      this.contentBottom = visibleBottom
+      addedBottom = true
     }
 
     if (addedTop && this.topFixedRows > 0) {
