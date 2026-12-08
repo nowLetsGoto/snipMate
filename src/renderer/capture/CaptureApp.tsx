@@ -607,14 +607,26 @@ function CaptureSession({
         setAutoScrollNotice('抓帧失败，请重新开始滚动截图')
         return
       }
-      autoScrollDirectionRef.current = direction
-      setAutoScrollDirection(direction)
-      autoScrollPacerRef.current.reset()
-      autoScrollRef.current = true
-      autoScrollGenerationRef.current += 1
-      setAutoScrollActive(true)
-      setAutoScrollNotice(null)
-      updateScrollStatus('auto')
+      // 静默预检辅助功能：旧授权记录的签名要求与当前包不匹配时（覆盖安装后
+      // 常见），给出应用内引导，绝不触发系统授权弹窗；原生层同样静默。
+      void (async () => {
+        const perms = await window.snip.getPermissionStatus()
+        if (!perms.accessibility) {
+          setAutoScrollNotice(
+            '辅助功能授权与当前版本不匹配：请在系统设置 → 隐私与安全性 → 辅助功能中删除旧 SnipMate 条目，再重新勾选 /Applications/SnipMate.app（一次性操作，之后同证书包可复用）'
+          )
+          return
+        }
+        if (autoScrollRef.current) return
+        autoScrollDirectionRef.current = direction
+        setAutoScrollDirection(direction)
+        autoScrollPacerRef.current.reset()
+        autoScrollRef.current = true
+        autoScrollGenerationRef.current += 1
+        setAutoScrollActive(true)
+        setAutoScrollNotice(null)
+        updateScrollStatus('auto')
+      })()
     },
     [autoScrollPlan, regionPhysical, finishAutoScroll, updateScrollStatus]
   )
@@ -1376,12 +1388,14 @@ function CaptureSession({
       {phase === 'scroll' && autoScrollNotice && scrollStatus !== 'paused' && (
         <div
           className={`absolute left-1/2 top-8 flex max-w-[80vw] -translate-x-1/2 items-center gap-3 rounded-card px-4 py-2 text-center text-sm text-white shadow-soft ${
-            scrollStatus === 'error' ? 'pointer-events-auto bg-danger' : 'pointer-events-none bg-ink/80'
+            scrollStatus === 'error' || /辅助功能/.test(autoScrollNotice ?? '')
+              ? 'pointer-events-auto bg-danger'
+              : 'pointer-events-none bg-ink/80'
           }`}
           style={{ zIndex: 36 }}
         >
           <span>{autoScrollNotice}</span>
-          {scrollStatus === 'error' && /辅助功能/.test(autoScrollNotice) && (
+          {/辅助功能/.test(autoScrollNotice ?? '') && (
             <button
               type="button"
               className="shrink-0 rounded bg-white/20 px-2 py-1 text-xs font-medium hover:bg-white/30"

@@ -880,14 +880,13 @@ static napi_value sendScrollAt(napi_env env, napi_callback_info info) {
   }
 
   if (!AXIsProcessTrusted()) {
-    NSDictionary *options = @{ (__bridge id)kAXTrustedCheckOptionPrompt: @YES };
-    if (!AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options)) {
-      napi_throw_error(
-          env,
-          NULL,
-          "辅助功能授权记录与当前签名或版本不匹配，请删除旧的 SnipMate 条目并重新添加当前应用后重启");
-      return undefinedValue(env);
-    }
+    // 静默拒绝：不弹系统授权框。旧授权记录的 csreq 与当前签名不匹配时
+    // （覆盖安装后常见），弹窗只会反复打扰用户；由上层给出可操作的引导。
+    napi_throw_error(
+        env,
+        NULL,
+        "辅助功能授权记录与当前签名或版本不匹配，请删除旧的 SnipMate 条目并重新添加当前应用后重启");
+    return undefinedValue(env);
   }
 
   // Quartz 约定：delta < 0 向下（内容上移），delta > 0 向上（内容下移）。
@@ -913,6 +912,14 @@ static napi_value sendScrollAt(napi_env env, napi_callback_info info) {
   return posted;
 }
 
+/* 静默查询辅助功能信任状态（不弹系统框），供上层在点击前给出引导。 */
+static napi_value isAccessibilityTrusted(napi_env env, napi_callback_info info) {
+  (void)info;
+  napi_value result;
+  napi_get_boolean(env, AXIsProcessTrusted() ? true : false, &result);
+  return result;
+}
+
 static napi_value init(napi_env env, napi_value exports) {
   napi_property_descriptor properties[] = {
     { "listWindows", NULL, listWindows, NULL, NULL, NULL, napi_default, NULL },
@@ -926,9 +933,10 @@ static napi_value init(napi_env env, napi_value exports) {
     { "startScrollMonitor", NULL, startScrollMonitor, NULL, NULL, NULL, napi_default, NULL },
     { "stopScrollMonitor", NULL, stopScrollMonitor, NULL, NULL, NULL, napi_default, NULL },
     { "getScrollDirection", NULL, getScrollDirection, NULL, NULL, NULL, napi_default, NULL },
-    { "getScrollTargetPid", NULL, getScrollTargetPid, NULL, NULL, NULL, napi_default, NULL }
+    { "getScrollTargetPid", NULL, getScrollTargetPid, NULL, NULL, NULL, napi_default, NULL },
+    { "isAccessibilityTrusted", NULL, isAccessibilityTrusted, NULL, NULL, NULL, napi_default, NULL }
   };
-  napi_define_properties(env, exports, 12, properties);
+  napi_define_properties(env, exports, 13, properties);
   return exports;
 }
 

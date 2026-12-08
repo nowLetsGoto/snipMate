@@ -34,6 +34,7 @@ import type { CaptureService } from './capture'
 import {
   getMacScrollDirection,
   getMacScrollTargetPid,
+  isMacAccessibilityTrusted,
   sendMacScrollAt,
   startMacScrollMonitor,
   stopMacScrollMonitor
@@ -454,7 +455,10 @@ export class IpcRouter {
     // ---------- 权限 ----------
 
     ipcMain.handle(IPC.AppPermissionStatus, (): PermissionStatusResult => {
-      return { screen: captureService.checkPermission() }
+      return {
+        screen: captureService.checkPermission(),
+        accessibility: isMacAccessibilityTrusted()
+      }
     })
 
     ipcMain.on(IPC.AppOpenScreenPrivacy, () => {

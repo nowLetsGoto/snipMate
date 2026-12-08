@@ -228,6 +228,8 @@ export interface PinIdPayload {
 
 export interface PermissionStatusResult {
   screen: PermissionState
+  /** 辅助功能是否信任当前进程；false 时自动滚动不可用，需引导重新授权。 */
+  accessibility: boolean
 }
 
 export interface TranslateImagePayload {

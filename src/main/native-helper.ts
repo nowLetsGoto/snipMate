@@ -40,6 +40,8 @@ interface MacNativeAddon {
   getScrollDirection?: () => CaptureScrollDirectionResult
   /** 按全局 DIP 点查找最上层应用 PID；返回 0 表示没有可用窗口。 */
   getScrollTargetPid?: (x: number, y: number) => number
+  /** 静默查询辅助功能信任状态，不弹系统授权框。 */
+  isAccessibilityTrusted?: () => boolean
 }
 
 let resolvedAddon: MacNativeAddon | null | undefined
@@ -147,6 +149,18 @@ export async function recognizeMacText(
   } catch (error) {
     console.warn('[SnipMate] macOS Vision OCR failed, falling back to Tesseract:', error)
     return null
+  }
+}
+
+/** 辅助功能是否信任当前进程；旧组件/非 macOS 视为 true（不阻断既有降级路径）。 */
+export function isMacAccessibilityTrusted(): boolean {
+  if (process.platform !== 'darwin') return true
+  const query = loadMacNativeAddon()?.isAccessibilityTrusted
+  if (typeof query !== 'function') return true
+  try {
+    return query() === true
+  } catch {
+    return true
   }
 }
 
