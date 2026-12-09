@@ -9,7 +9,7 @@ import type {
   CaptureFramePayload,
   CaptureIgnoreMousePayload,
   CapturePresentedPayload,
-  CaptureScrollAtPayload,
+  
   CaptureScrollDirectionResult,
   CaptureScrollRegionPayload,
   CaptureScrollRegionResult,
@@ -33,9 +33,6 @@ import type {
 import type { CaptureService } from './capture'
 import {
   getMacScrollDirection,
-  getMacScrollTargetPid,
-  isMacAccessibilityTrusted,
-  sendMacScrollAt,
   startMacScrollMonitor,
   stopMacScrollMonitor
 } from './native-helper'
@@ -242,45 +239,6 @@ export class IpcRouter {
       }
     )
 
-    ipcMain.handle(IPC.CaptureScrollAt, (event, payload: CaptureScrollAtPayload): void => {
-      const captureWindow = BrowserWindow.fromWebContents(event.sender)
-      if (
-        !payload ||
-        !captureWindow ||
-        captureWindow.isDestroyed() ||
-        !Number.isSafeInteger(payload.displayId) ||
-        !Number.isSafeInteger(payload.capturedAt) ||
-        !windowManager.isCurrentCaptureSession(captureWindow, payload.displayId, payload.capturedAt)
-      ) {
-        throw new Error('截图会话已结束')
-      }
-      if (process.platform !== 'darwin') throw new Error('自动滚动截图仅支持 macOS')
-
-      const display = screen.getAllDisplays().find((item) => item.id === payload.displayId)
-      const { x, y, pixels, targetPid, up } = payload
-      if (
-        !display ||
-        !Number.isFinite(x) || !Number.isFinite(y) ||
-        x < 0 || x >= display.bounds.width ||
-        y < 0 || y >= display.bounds.height ||
-        !Number.isFinite(pixels) || pixels < 1 || pixels > 1200 ||
-        (up !== undefined && typeof up !== 'boolean') ||
-        (targetPid !== undefined &&
-          (!Number.isSafeInteger(targetPid) || targetPid <= 0 || targetPid > 2147483647))
-      ) {
-        throw new Error('滚动位置、目标应用或滚动步长不合法')
-      }
-
-      // Electron screen.bounds 与 CGEventSetLocation 均为全局显示器逻辑坐标（DIP）。
-      // 渲染层窗口列表会过滤近全屏窗口；这里再按真实屏幕点定位一次 PID，
-      // 确保滚轮进入 WPS 等目标应用，而不是被全屏遮罩吞掉。
-      const globalX = display.bounds.x + x
-      const globalY = display.bounds.y + y
-      const nativePid = getMacScrollTargetPid(globalX, globalY)
-      const resolvedPid = nativePid !== null && nativePid > 0 ? nativePid : targetPid
-      sendMacScrollAt(globalX, globalY, pixels, resolvedPid, up === true)
-    })
-
     ipcMain.handle(
       IPC.CaptureScrollDirection,
       (_e, reset?: boolean): CaptureScrollDirectionResult => {
@@ -455,10 +413,7 @@ export class IpcRouter {
     // ---------- 权限 ----------
 
     ipcMain.handle(IPC.AppPermissionStatus, (): PermissionStatusResult => {
-      return {
-        screen: captureService.checkPermission(),
-        accessibility: isMacAccessibilityTrusted()
-      }
+      return { screen: captureService.checkPermission() }
     })
 
     ipcMain.on(IPC.AppOpenScreenPrivacy, () => {

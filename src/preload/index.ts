@@ -48,17 +48,6 @@ const api: SnipAPI = {
   grabScrollRegion(displayId: number, capturedAt: number, regionPhysical: Rect): Promise<CaptureScrollRegionResult> {
     return ipcRenderer.invoke(IPC.CaptureScrollRegion, { displayId, capturedAt, regionPhysical })
   },
-  scrollCaptureAt(
-    displayId: number,
-    capturedAt: number,
-    x: number,
-    y: number,
-    pixels: number,
-    targetPid?: number,
-    up?: boolean
-  ): Promise<void> {
-    return ipcRenderer.invoke(IPC.CaptureScrollAt, { displayId, capturedAt, x, y, pixels, targetPid, up })
-  },
   getScrollDirection(reset = false): Promise<CaptureScrollDirectionResult> {
     return ipcRenderer.invoke(IPC.CaptureScrollDirection, reset)
   },

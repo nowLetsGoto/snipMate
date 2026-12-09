@@ -18,11 +18,9 @@ const ipcMocks = vi.hoisted(() => ({
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
   fromWebContents: vi.fn(),
   getAllDisplays: vi.fn(),
-  sendScrollAt: vi.fn(),
   startScrollMonitor: vi.fn(),
   stopScrollMonitor: vi.fn(),
-  getScrollDirection: vi.fn(),
-  getScrollTargetPid: vi.fn()
+  getScrollDirection: vi.fn()
 }))
 
 vi.mock('electron', () => ({
@@ -43,11 +41,9 @@ vi.mock('electron', () => ({
 }))
 
 vi.mock('../src/main/native-helper', () => ({
-  sendMacScrollAt: ipcMocks.sendScrollAt,
   startMacScrollMonitor: ipcMocks.startScrollMonitor,
   stopMacScrollMonitor: ipcMocks.stopScrollMonitor,
-  getMacScrollDirection: ipcMocks.getScrollDirection,
-  getMacScrollTargetPid: ipcMocks.getScrollTargetPid
+  getMacScrollDirection: ipcMocks.getScrollDirection
 }))
 
 const DISPLAY = {
@@ -173,85 +169,14 @@ describe('grabScrollRegion 接口类型契约', () => {
   })
 })
 
-describe('自动滚轮目标与方向 IPC', () => {
+describe('滚轮方向 IPC', () => {
   beforeEach(() => {
     ipcMocks.handlers.clear()
     ipcMocks.fromWebContents.mockReset()
     ipcMocks.getAllDisplays.mockReset()
-    ipcMocks.sendScrollAt.mockReset()
     ipcMocks.startScrollMonitor.mockReset().mockReturnValue(true)
     ipcMocks.stopScrollMonitor.mockReset()
     ipcMocks.getScrollDirection.mockReset().mockReturnValue({ direction: 'reverse', sequence: 7 })
-    ipcMocks.getScrollTargetPid.mockReset().mockReturnValue(0)
-  })
-
-  it('CaptureScrollAt 把 targetPid 与显示器内 DIP 坐标传给原生层', () => {
-    createRouter()
-    const handler = ipcMocks.handlers.get(IPC.CaptureScrollAt)
-    expect(handler).toBeDefined()
-    handler!({
-      sender: {}
-    }, {
-      displayId: 1,
-      capturedAt: 42,
-      x: 10,
-      y: 20,
-      pixels: 30,
-      targetPid: 123
-    })
-    expect(ipcMocks.sendScrollAt).toHaveBeenCalledWith(10, 20, 30, 123, false)
-  })
-
-  it('CaptureScrollAt up=true 时向原生层传递向上滚轮标志', () => {
-    createRouter()
-    const handler = ipcMocks.handlers.get(IPC.CaptureScrollAt)
-    handler!(
-      { sender: {} },
-      { displayId: 1, capturedAt: 42, x: 10, y: 20, pixels: 30, targetPid: 123, up: true }
-    )
-    expect(ipcMocks.sendScrollAt).toHaveBeenCalledWith(10, 20, 30, 123, true)
-  })
-
-  it('CaptureScrollAt 拒绝非布尔 up', () => {
-    createRouter()
-    const handler = ipcMocks.handlers.get(IPC.CaptureScrollAt)
-    expect(() =>
-      handler!(
-        { sender: {} },
-        { displayId: 1, capturedAt: 42, x: 10, y: 20, pixels: 30, up: 'yes' as unknown as boolean }
-      )
-    ).toThrow()
-    expect(ipcMocks.sendScrollAt).not.toHaveBeenCalled()
-  })
-
-  it('主进程按全局屏幕点解析目标 PID，并优先于渲染层提示', () => {
-    createRouter()
-    ipcMocks.getScrollTargetPid.mockReturnValue(77)
-    const handler = ipcMocks.handlers.get(IPC.CaptureScrollAt)
-    handler!(
-      { sender: {} },
-      { displayId: 1, capturedAt: 42, x: 10, y: 20, pixels: 30, targetPid: 123 }
-    )
-    expect(ipcMocks.getScrollTargetPid).toHaveBeenCalledWith(10, 20)
-    expect(ipcMocks.sendScrollAt).toHaveBeenCalledWith(10, 20, 30, 77, false)
-  })
-
-  it.each([0, -1, 1.5, Number.NaN])('拒绝非法 targetPid=%s', (targetPid) => {
-    createRouter()
-    const handler = ipcMocks.handlers.get(IPC.CaptureScrollAt)
-    expect(() =>
-      handler!({
-        sender: {}
-      }, {
-        displayId: 1,
-        capturedAt: 42,
-        x: 10,
-        y: 20,
-        pixels: 30,
-        targetPid
-      })
-    ).toThrow()
-    expect(ipcMocks.sendScrollAt).not.toHaveBeenCalled()
   })
 
   it('CaptureStart 为滚动会话重置并启动方向监听', async () => {
@@ -285,11 +210,9 @@ describe('CaptureScrollRegion IPC 边界', () => {
     ipcMocks.handlers.clear()
     ipcMocks.fromWebContents.mockReset()
     ipcMocks.getAllDisplays.mockReset()
-    ipcMocks.sendScrollAt.mockReset()
     ipcMocks.startScrollMonitor.mockReset().mockReturnValue(true)
     ipcMocks.stopScrollMonitor.mockReset()
     ipcMocks.getScrollDirection.mockReset().mockReturnValue({ direction: 'reverse', sequence: 7 })
-    ipcMocks.getScrollTargetPid.mockReset().mockReturnValue(0)
   })
 
   // ---------- 会话 / 载荷守卫 ----------

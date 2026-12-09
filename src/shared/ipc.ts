@@ -28,7 +28,6 @@ export const IPC = {
   /** R→M invoke：滚动截图只采集物理像素选区，失败时返回干净的全屏帧 */
   CaptureScrollRegion: 'capture:scroll-region',
   /** R→M invoke：向当前截图选区内的显示器位置提交向下滚轮事件 */
-  CaptureScrollAt: 'capture:scroll-at',
   /** R→M invoke：读取全局真实滚轮方向，供向上/向下拼接消歧 */
   CaptureScrollDirection: 'capture:scroll-direction',
   /** R→M send：关闭所有遮罩窗 */
@@ -132,21 +131,6 @@ export interface CaptureScrollRegionResult {
   cropped: boolean
 }
 
-export interface CaptureScrollAtPayload {
-  displayId: number
-  /** 发起请求的活动截图会话 token。 */
-  capturedAt: number
-  /** 本显示器内的逻辑坐标（DIP），由主进程换算为全局坐标。 */
-  x: number
-  y: number
-  /** 滚动的像素步长，范围 1..1200。 */
-  pixels: number
-  /** 选区所属应用 PID；提供时用 CGEventPostToPid 定向投递，避免遮罩截获。 */
-  targetPid?: number
-  /** true 投递向上滚轮（向上自动采集）；默认向下。 */
-  up?: boolean
-}
-
 export interface CaptureScrollDirectionResult {
   /** 最近一次真实滚轮方向：forward=向下、reverse=向上、null=没有方向证据。 */
   direction: 'forward' | 'reverse' | null
@@ -228,8 +212,6 @@ export interface PinIdPayload {
 
 export interface PermissionStatusResult {
   screen: PermissionState
-  /** 辅助功能是否信任当前进程；false 时自动滚动不可用，需引导重新授权。 */
-  accessibility: boolean
 }
 
 export interface TranslateImagePayload {
@@ -246,16 +228,6 @@ export interface SnipAPI {
   grabFrame(displayId: number, capturedAt: number, hideOverlay?: boolean): Promise<CaptureFrame>
   /** regionPhysical 相对显示器、以物理像素计；cropped=false 时返回全屏供渲染层裁剪。 */
   grabScrollRegion(displayId: number, capturedAt: number, regionPhysical: Rect): Promise<CaptureScrollRegionResult>
-  /** 在选区内的显示器相对 DIP 点滚动（默认向下，up=true 向上）；缺少 macOS 辅助功能权限时拒绝。 */
-  scrollCaptureAt(
-    displayId: number,
-    capturedAt: number,
-    x: number,
-    y: number,
-    pixels: number,
-    targetPid?: number,
-    up?: boolean
-  ): Promise<void>
   /** 获取最近一次真实滚轮方向与序号；reset=true 时新建滚动会话并重置序号。 */
   getScrollDirection(reset?: boolean): Promise<CaptureScrollDirectionResult>
   cancelCapture(): void

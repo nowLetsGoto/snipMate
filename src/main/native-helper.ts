@@ -32,16 +32,10 @@ interface MacNativeAddon {
     width: number,
     height: number
   ) => Promise<Buffer>
-  /** true 仅表示系统滚轮事件已提交，目标是否滚动由后续截图帧确认；up=true 投递向上滚轮。 */
-  sendScrollAt?: (x: number, y: number, pixels: number, targetPid?: number, up?: boolean) => boolean
   /** 监听全局真实滚轮，仅读方向，不改变/拦截事件。 */
   startScrollMonitor?: () => boolean
   stopScrollMonitor?: () => void
   getScrollDirection?: () => CaptureScrollDirectionResult
-  /** 按全局 DIP 点查找最上层应用 PID；返回 0 表示没有可用窗口。 */
-  getScrollTargetPid?: (x: number, y: number) => number
-  /** 静默查询辅助功能信任状态，不弹系统授权框。 */
-  isAccessibilityTrusted?: () => boolean
 }
 
 let resolvedAddon: MacNativeAddon | null | undefined
@@ -72,20 +66,6 @@ export function hasMacNativeAddon(): boolean {
   return loadMacNativeAddon() !== null
 }
 
-/** 在全局显示器逻辑坐标（DIP）投递滚轮（默认向下，up=true 向上）；未投递时必须抛错。 */
-export function sendMacScrollAt(
-  x: number,
-  y: number,
-  pixels: number,
-  targetPid?: number,
-  up = false
-): void {
-  if (process.platform !== 'darwin') throw new Error('自动滚动截图仅支持 macOS')
-  const sendScroll = loadMacNativeAddon()?.sendScrollAt
-  if (typeof sendScroll !== 'function') throw new Error('macOS 原生滚动组件不可用，请重新构建原生组件')
-  if (sendScroll(x, y, pixels, targetPid, up) !== true) throw new Error('macOS 滚轮事件未成功提交')
-}
-
 /** 启动只读滚轮监听；旧组件/无权限时返回 false，手动拼接退回无方向证据。 */
 export function startMacScrollMonitor(): boolean {
   if (process.platform !== 'darwin') return false
@@ -103,18 +83,6 @@ export function stopMacScrollMonitor(): void {
     loadMacNativeAddon()?.stopScrollMonitor?.()
   } catch {
     // 会话结束/应用退出时，清理监听失败不应阻断关闭流程。
-  }
-}
-
-/** 在主进程按真实屏幕点定位滚轮目标，避免渲染层窗口列表过滤近全屏窗口。 */
-export function getMacScrollTargetPid(x: number, y: number): number | null {
-  const resolve = loadMacNativeAddon()?.getScrollTargetPid
-  if (typeof resolve !== 'function') return null
-  try {
-    const pid = resolve(x, y)
-    return Number.isSafeInteger(pid) && pid > 0 ? pid : null
-  } catch {
-    return null
   }
 }
 
@@ -149,18 +117,6 @@ export async function recognizeMacText(
   } catch (error) {
     console.warn('[SnipMate] macOS Vision OCR failed, falling back to Tesseract:', error)
     return null
-  }
-}
-
-/** 辅助功能是否信任当前进程；旧组件/非 macOS 视为 true（不阻断既有降级路径）。 */
-export function isMacAccessibilityTrusted(): boolean {
-  if (process.platform !== 'darwin') return true
-  const query = loadMacNativeAddon()?.isAccessibilityTrusted
-  if (typeof query !== 'function') return true
-  try {
-    return query() === true
-  } catch {
-    return true
   }
 }
 

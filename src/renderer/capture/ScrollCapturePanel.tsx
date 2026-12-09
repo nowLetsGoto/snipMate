@@ -7,10 +7,6 @@ export type ScrollCaptureStatus =
   | 'starting'
   | 'waiting'
   | 'capturing'
-  /** 由系统滚轮小步驱动，每帧验证后才继续下一步。 */
-  | 'auto'
-  /** 连续多次滚轮未产生新增内容，判定已到页面底部。 */
-  | 'completed'
   /** 帧间已无可信重叠（滚动过快）：停止追加，等待用户回到中断处自动续采。 */
   | 'paused'
   | 'error'
@@ -27,23 +23,14 @@ export interface ScrollCapturePanelProps {
   onCopy: () => void
   onSave: () => void
   onPin: () => void
-  /** 自动采集是否运行中（决定按钮高亮与停止文案）。 */
-  autoScrollActive: boolean
-  /** 选区底部自动采集方向：forward=向下、reverse=向上。 */
-  autoScrollDirection: 'forward' | 'reverse'
-  /** 选区底部双按钮：再点同方向停止，点另一方向换向重启。 */
-  onToggleAutoScroll: (direction: 'forward' | 'reverse') => void
   previewStyle: React.CSSProperties
   toolbarStyle: React.CSSProperties
-  autoControlStyle: React.CSSProperties
 }
 
 const STATUS_TEXT: Record<ScrollCaptureStatus, string> = {
   starting: '准备中',
   waiting: '等待滚动',
   capturing: '正在采集',
-  auto: '自动滚动中',
-  completed: '已到页面底部',
   paused: '已暂停采集',
   error: '采集失败'
 }
@@ -64,12 +51,8 @@ export function ScrollCapturePanel(props: ScrollCapturePanelProps): React.JSX.El
     onCopy,
     onSave,
     onPin,
-    autoScrollActive,
-    autoScrollDirection,
-    onToggleAutoScroll,
     previewStyle,
-    toolbarStyle,
-    autoControlStyle
+    toolbarStyle
   } = props
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const lastPreviewAtRef = useRef(0)
@@ -128,16 +111,12 @@ export function ScrollCapturePanel(props: ScrollCapturePanelProps): React.JSX.El
               className={`h-2 w-2 shrink-0 rounded-full ${
                 status === 'error' || status === 'paused'
                   ? 'bg-danger'
-                  : busy || status === 'auto'
+                  : busy
                     ? 'animate-pulse bg-primary'
                     : 'bg-accent'
               }`}
             />
-            <span className="truncate text-xs font-medium text-ink">
-              {status === 'completed' && autoScrollDirection === 'reverse'
-                ? '已到页面顶部'
-                : STATUS_TEXT[status]}
-            </span>
+            <span className="truncate text-xs font-medium text-ink">{STATUS_TEXT[status]}</span>
           </div>
           <span className="shrink-0 text-[11px] text-ink-secondary">{frameCount} 帧</span>
         </header>
@@ -204,40 +183,6 @@ export function ScrollCapturePanel(props: ScrollCapturePanelProps): React.JSX.El
         </button>
       </div>
 
-      {/* 选区底部：向下/向上两个自动采集小按钮；再点同方向停止，点另一方向换向。 */}
-      <div
-        className="absolute flex select-none gap-1"
-        style={autoControlStyle}
-        onMouseEnter={handleEnter}
-        onMouseLeave={handleLeave}
-        onMouseDown={(event) => event.stopPropagation()}
-      >
-        {(['forward', 'reverse'] as const).map((direction) => {
-          const active = autoScrollActive && autoScrollDirection === direction
-          const label = direction === 'forward' ? '向下' : '向上'
-          return (
-            <button
-              key={direction}
-              type="button"
-              className={`flex h-full flex-1 items-center justify-center gap-1 rounded-card border px-2 text-xs font-medium shadow-pop transition-colors ${
-                active
-                  ? 'border-primary bg-primary text-white'
-                  : 'border-mist bg-paper text-ink hover:border-primary'
-              } ${exporting ? 'cursor-not-allowed opacity-40' : ''}`}
-              aria-pressed={active}
-              title={active ? `停止${label}自动滚动截图` : `开始${label}自动滚动截图`}
-              disabled={exporting}
-              onClick={() => onToggleAutoScroll(direction)}
-            >
-              <span className={`inline-flex ${direction === 'reverse' ? 'rotate-180' : ''}`}>
-                <Icon name="scroll" />
-              </span>
-              <span>{active ? `停止${label}` : `${label}采集`}</span>
-              {active && <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-white" />}
-            </button>
-          )
-        })}
-      </div>
     </>
   )
 }

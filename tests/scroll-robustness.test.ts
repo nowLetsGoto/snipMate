@@ -295,7 +295,7 @@ describe('慢速滚动与静止噪声', () => {
   })
 })
 
-describe('向上自动采集闭环', () => {
+describe('向上滚动拼接闭环', () => {
   it('带步长先验逐帧向顶部扩展，长图逐像素完整且底栏只一份', () => {
     const fake = installFakeDocument()
     const e = new StitchEngine()

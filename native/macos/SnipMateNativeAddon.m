@@ -773,153 +773,7 @@ static napi_value getScrollDirection(napi_env env, napi_callback_info info) {
   return result;
 }
 
-/*
- * 按全局屏幕点找真正的滚动目标 PID。渲染层的窗口列表会过滤近全屏窗口，
- * 主进程必须按实际点击点再查一次 CoreGraphics，避免自动滚轮退回 HID 后被遮罩吞掉。
- */
-static int32_t scrollTargetPidAtPoint(double x, double y) {
-  CGPoint point = CGPointMake(x, y);
-  CFArrayRef raw = CGWindowListCopyWindowInfo(
-      kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
-      kCGNullWindowID);
-  if (raw == NULL) return 0;
-
-  NSArray *windows = CFBridgingRelease(raw);
-  int32_t bestPid = 0;
-  double bestArea = DBL_MAX;
-  const int32_t selfPid = (int32_t)getpid();
-
-  for (NSDictionary *window in windows) {
-    NSNumber *layer = window[(id)kCGWindowLayer];
-    NSNumber *alpha = window[(id)kCGWindowAlpha];
-    if (layer.integerValue != 0 || alpha.doubleValue <= 0) continue;
-
-    NSNumber *pidNumber = window[(id)kCGWindowOwnerPID];
-    int32_t pid = pidNumber.intValue;
-    if (pid <= 0 || pid == selfPid) continue;
-
-    NSDictionary *bounds = window[(id)kCGWindowBounds];
-    CGRect rect = CGRectZero;
-    if (bounds == nil ||
-        !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bounds, &rect) ||
-        !CGRectContainsPoint(rect, point)) {
-      continue;
-    }
-    const double area = rect.size.width * rect.size.height;
-    if (area < bestArea) {
-      bestArea = area;
-      bestPid = pid;
-    }
-  }
-  return bestPid;
-}
-
-static napi_value getScrollTargetPid(napi_env env, napi_callback_info info) {
-  size_t argc = 2;
-  napi_value argv[2];
-  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
-  double x = 0;
-  double y = 0;
-  if (argc != 2 ||
-      napi_get_value_double(env, argv[0], &x) != napi_ok ||
-      napi_get_value_double(env, argv[1], &y) != napi_ok ||
-      !isfinite(x) || !isfinite(y)) {
-    napi_throw_type_error(env, NULL, "invalid scroll target point");
-    return undefinedValue(env);
-  }
-  return numberValue(env, (double)scrollTargetPidAtPoint(x, y));
-}
-
-/*
- * CGEvent 使用以主显示器左上角为原点的全局显示器逻辑坐标（DIP），
- * 与 Electron screen 的显示器 bounds 坐标一致；仅投递滚轮，不改变鼠标位置或焦点。
- * up=false（默认）投递向下滚轮，up=true 投递向上滚轮，供向上自动采集复用同一闭环。
- */
-static napi_value sendScrollAt(napi_env env, napi_callback_info info) {
-  size_t argc = 5;
-  napi_value argv[5];
-  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
-  double x = 0;
-  double y = 0;
-  double pixels = 0;
-  int32_t targetPid = 0;
-  bool up = false;
-  if (argc < 3 || argc > 5 ||
-      napi_get_value_double(env, argv[0], &x) != napi_ok ||
-      napi_get_value_double(env, argv[1], &y) != napi_ok ||
-      napi_get_value_double(env, argv[2], &pixels) != napi_ok ||
-      !isfinite(x) || !isfinite(y) || !isfinite(pixels) ||
-      pixels < 1 || pixels > 1200) {
-    napi_throw_type_error(env, NULL, "invalid scroll position or pixels (1..1200)");
-    return undefinedValue(env);
-  }
-  if (argc == 4) {
-    napi_valuetype pidType;
-    if (napi_typeof(env, argv[3], &pidType) == napi_ok &&
-        pidType != napi_undefined && pidType != napi_null) {
-      if (napi_get_value_int32(env, argv[3], &targetPid) != napi_ok || targetPid <= 0) {
-        napi_throw_type_error(env, NULL, "invalid target process id");
-        return undefinedValue(env);
-      }
-    }
-  }
-  if (argc == 5) {
-    napi_valuetype upType;
-    if (napi_typeof(env, argv[4], &upType) == napi_ok && upType == napi_boolean) {
-      napi_get_value_bool(env, argv[4], &up);
-    }
-  }
-
-  CGPoint point = CGPointMake(x, y);
-  uint32_t displayCount = 0;
-  CGDirectDisplayID displayId = kCGNullDirectDisplay;
-  if (CGGetDisplaysWithPoint(point, 1, &displayId, &displayCount) != kCGErrorSuccess ||
-      displayCount == 0) {
-    napi_throw_type_error(env, NULL, "scroll position is outside the displays");
-    return undefinedValue(env);
-  }
-
-  if (!AXIsProcessTrusted()) {
-    // 静默拒绝：不弹系统授权框。旧授权记录的 csreq 与当前签名不匹配时
-    // （覆盖安装后常见），弹窗只会反复打扰用户；由上层给出可操作的引导。
-    napi_throw_error(
-        env,
-        NULL,
-        "辅助功能授权记录与当前签名或版本不匹配，请删除旧的 SnipMate 条目并重新添加当前应用后重启");
-    return undefinedValue(env);
-  }
-
-  // Quartz 约定：delta < 0 向下（内容上移），delta > 0 向上（内容下移）。
-  const int32_t delta = (int32_t)lround(pixels);
-  CGEventRef scroll = CGEventCreateScrollWheelEvent(
-      NULL, kCGScrollEventUnitPixel, 1, up ? delta : -delta);
-  if (scroll == NULL) {
-    napi_throw_error(env, NULL, "无法创建 macOS 滚轮事件");
-    return undefinedValue(env);
-  }
-  CGEventSetLocation(scroll, point);
-  if (targetPid > 0) {
-    // 全屏截图遮罩在最上层；直接投递到目标应用，避免滚轮被遮罩或前台应用吞掉。
-    CGEventPostToPid((pid_t)targetPid, scroll);
-  } else {
-    CGEventPost(kCGHIDEventTap, scroll);
-  }
-  CFRelease(scroll);
-
-  // CGEventPost 不报告目标窗口是否消费事件；上层从下一帧判断真实位移。
-  napi_value posted;
-  napi_get_boolean(env, true, &posted);
-  return posted;
-}
-
-/* 静默查询辅助功能信任状态（不弹系统框），供上层在点击前给出引导。 */
-static napi_value isAccessibilityTrusted(napi_env env, napi_callback_info info) {
-  (void)info;
-  napi_value result;
-  napi_get_boolean(env, AXIsProcessTrusted() ? true : false, &result);
-  return result;
-}
-
+/* 静默查询辅助功能信任状态的接口已随自动滚动功能移除。 */
 static napi_value init(napi_env env, napi_value exports) {
   napi_property_descriptor properties[] = {
     { "listWindows", NULL, listWindows, NULL, NULL, NULL, napi_default, NULL },
@@ -929,14 +783,11 @@ static napi_value init(napi_env env, napi_value exports) {
     { "captureDisplayBelowWindowAsync", NULL, captureDisplayBelowWindowAsync, NULL, NULL, NULL, napi_default, NULL },
     { "captureRegionBelowWindowAsync", NULL, captureRegionBelowWindowAsync, NULL, NULL, NULL, napi_default, NULL },
     { "recognizeTextAsync", NULL, recognizeTextAsync, NULL, NULL, NULL, napi_default, NULL },
-    { "sendScrollAt", NULL, sendScrollAt, NULL, NULL, NULL, napi_default, NULL },
     { "startScrollMonitor", NULL, startScrollMonitor, NULL, NULL, NULL, napi_default, NULL },
     { "stopScrollMonitor", NULL, stopScrollMonitor, NULL, NULL, NULL, napi_default, NULL },
-    { "getScrollDirection", NULL, getScrollDirection, NULL, NULL, NULL, napi_default, NULL },
-    { "getScrollTargetPid", NULL, getScrollTargetPid, NULL, NULL, NULL, napi_default, NULL },
-    { "isAccessibilityTrusted", NULL, isAccessibilityTrusted, NULL, NULL, NULL, napi_default, NULL }
+    { "getScrollDirection", NULL, getScrollDirection, NULL, NULL, NULL, napi_default, NULL }
   };
-  napi_define_properties(env, exports, 13, properties);
+  napi_define_properties(env, exports, 10, properties);
   return exports;
 }
 
